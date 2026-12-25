@@ -2,6 +2,19 @@
 
 synthexis for FL Studio on macOS (Apple Silicon), VST3 and CLAP. Downloads on the [releases page](https://github.com/smashburger-dev/synthexis/releases).
 
+## 0.1.5 (2026-12-25)
+
+Security dependency updates for the macOS plug-ins (VST3, CLAP, AU) and repo tooling. No change to features, routes, or host behavior.
+
+Changed:
+- Vendored `nih-plug` optional dependency `rtrb` updated from `0.2.2` (`0.2.3` locked) to `0.3.6` to fix `RUSTSEC-2026-0274` (double-free / use-after-free in `ReadChunk::commit`).
+- `serde_json` updated from `1.0.154` to `1.0.157` across `plugin/`, `probes/fl-resize/`, and `probes/fl-camera-plugin/` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`).
+- `rustix` updated from `1.1.5` to `1.1.6`/`1.1.7` in `probes/fl-camera-plugin/` (`RUSTSEC-2026-0486` / `GHSA-jh2m-fhpj-3vr7`), and `probes/fl-camera-plugin/` now patches `nih-plug` to the vendored copy.
+- `filelock` updated from `4.2.4` to `4.7.0` in `probes/coreml-student-latency/uv.lock`.
+- Plugin version bumped from `0.1.4` to `0.1.5` so the Audio Unit, VST3, CLAP, and startup log identify the rebuilt binaries.
+
+Updating from 0.1.4: quit FL Studio and Logic Pro and run `install.command` again.
+
 ## 0.1.4 (2026-11-14)
 
 First steps toward Logic Pro and Ableton Live ([docs/host-support.md](docs/host-support.md), [probes/logic-au](probes/logic-au/RESULT.md)).
