@@ -88,3 +88,8 @@ answered, and egui-baseview resizes the plug-in's own NSView through
 `ViewportCommand::InnerSize` either way. On a VST3 host that refuses, the egui
 screen rect still shows the new size while the host's view keeps the old one.
 `probes/fl-resize` measures both.
+
+## Security update (2026-12-25)
+
+- `Cargo.toml`: bumped optional dependency `rtrb` from `0.2.2` to `0.3.6` to
+  fix RUSTSEC-2026-0274 (double-free / use-after-free in `ReadChunk::commit`).

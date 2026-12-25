@@ -2,6 +2,10 @@
 members = ["plugin", "xtask"]
 resolver = "2"
 
+[patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug = { path = "../../plugin/vendor/nih-plug" }
+nih_plug_egui = { path = "../../plugin/vendor/nih-plug/nih_plug_egui" }
+
 [profile.release]
 lto = false
 strip = true
