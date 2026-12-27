@@ -41,6 +41,10 @@ fi
 if [ -d synthexis.app ]; then
     cp -R synthexis.app "$APP/"
     echo "installed synthexis.app (camera relay for Logic Pro)"
+    printf '1' > "$APP/.permission-request"
+    echo "checking camera permission for Logic Pro helper (allow if macOS prompts)..."
+    /usr/bin/open -W -n -a "$APP/synthexis.app" --args --request-camera-permission 2>/dev/null || true
+    rm -f "$APP/.permission-request"
 fi
 
 for name in seg hand face; do
@@ -87,4 +91,4 @@ echo
 echo "Done. Next steps per DAW:"
 echo "  FL Studio:    add synthexis from the plug-in list and allow camera access."
 echo "  Ableton Live: Settings > Link, Tempo & MIDI -> Control Surface 'synthexis_bridge' (In/Out 'synthexis')."
-echo "  Logic Pro:    load synthexis (AU Instrument). First camera start opens synthexis.app for permission; use Cmd+L + Learn for knobs."
+echo "  Logic Pro:    load synthexis (AU Instrument). Camera permission was pre-checked during install; use Cmd+L + Learn for knobs."

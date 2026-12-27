@@ -413,6 +413,7 @@ struct Wrap {
 impl Editor for Wrap {
     fn spawn(&self, p: ParentWindowHandle, c: Arc<dyn GuiContext>) -> Box<dyn Any + Send> {
         OPEN_EDITORS.fetch_add(1, Ordering::AcqRel);
+        crate::engine::notify_demand();
         let view = match p {
             ParentWindowHandle::AppKitNsView(v) => v as usize,
             _ => 0,

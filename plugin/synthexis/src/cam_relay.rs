@@ -33,7 +33,9 @@ pub const KIND_SAMPLE: u8 = 11;
 pub const KIND_OVERLAY: u8 = 12;
 pub const KIND_PREVIEW: u8 = 13;
 
-const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+const RELAY_PREVIEW_MAX_W: usize = 1280;
+const RELAY_REQUEST_TTL: Duration = Duration::from_secs(30);
 const IDLE_EXIT: Duration = Duration::from_secs(10);
 const DEMAND_POLL: Duration = Duration::from_millis(120);
 const OVERLAY_EVERY: Duration = Duration::from_millis(33);
@@ -65,6 +67,61 @@ pub fn socket_path() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join("Library/Application Support/synthexis/cam-relay.sock")
+}
+
+fn relay_request_path(sock: &Path) -> PathBuf {
+    sock.with_file_name(".relay-request")
+}
+
+fn write_relay_request(sock: &Path) {
+    let req = relay_request_path(sock);
+    if let Some(dir) = req.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&req, b"1");
+}
+
+pub fn consume_relay_request(sock: &Path) -> bool {
+    let req = relay_request_path(sock);
+    let fresh = std::fs::metadata(&req)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= RELAY_REQUEST_TTL);
+    if req.exists() {
+        let _ = std::fs::remove_file(&req);
+    }
+    fresh
+}
+
+fn perm_request_path(sock: &Path) -> PathBuf {
+    sock.with_file_name(".permission-request")
+}
+
+pub fn consume_permission_request() -> bool {
+    let req = perm_request_path(&socket_path());
+    let fresh = std::fs::metadata(&req)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= RELAY_REQUEST_TTL);
+    if req.exists() {
+        let _ = std::fs::remove_file(&req);
+    }
+    fresh
+}
+
+pub fn should_run_relay() -> bool {
+    if std::env::var_os("SYNTHEXIS_CAMERA_RELAY").is_some() {
+        return true;
+    }
+    if consume_relay_request(&socket_path()) {
+        return true;
+    }
+    std::env::current_exe().ok().is_some_and(|exe| {
+        let s = exe.to_string_lossy().replace('\\', "/");
+        s.ends_with("Library/Application Support/synthexis/synthexis.app/Contents/MacOS/synthexis")
+    })
 }
 
 pub fn write_frame(w: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
@@ -185,13 +242,35 @@ fn apply_overlay(bytes: &[u8]) {
     *engine::FINGER_VALUES.lock() = w.finger_values;
 }
 
-/// Encodes preview for the socket at full resolution (1280x720 RGBA is 3.69 MB,
-/// well under `MAX_FRAME` 8 MB, with zero downscale cost).
+/// Encodes preview for the socket, keeping widths up to `RELAY_PREVIEW_MAX_W`
+/// 1:1 (so 1280x720 stays native with zero work) and scaling larger frames
+/// (e.g. 1920x1080) down to 1280px wide.
 fn encode_preview(p: &Preview) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + p.rgba.len());
-    out.extend_from_slice(&(p.w as u16).to_le_bytes());
-    out.extend_from_slice(&(p.h as u16).to_le_bytes());
-    out.extend_from_slice(&p.rgba);
+    if p.w <= RELAY_PREVIEW_MAX_W {
+        let mut out = Vec::with_capacity(4 + p.rgba.len());
+        out.extend_from_slice(&(p.w as u16).to_le_bytes());
+        out.extend_from_slice(&(p.h as u16).to_le_bytes());
+        out.extend_from_slice(&p.rgba);
+        return out;
+    }
+    let dst_w = RELAY_PREVIEW_MAX_W;
+    let dst_h = (p.h * dst_w / p.w).max(1);
+    let mut out = Vec::with_capacity(4 + dst_w * dst_h * 4);
+    out.extend_from_slice(&(dst_w as u16).to_le_bytes());
+    out.extend_from_slice(&(dst_h as u16).to_le_bytes());
+    for y in 0..dst_h {
+        let sy = (y * p.h / dst_h).min(p.h.saturating_sub(1));
+        let row_off = sy * p.w * 4;
+        for x in 0..dst_w {
+            let sx = (x * p.w / dst_w).min(p.w.saturating_sub(1));
+            let off = row_off + sx * 4;
+            if let Some(px) = p.rgba.get(off..off + 4) {
+                out.extend_from_slice(px);
+            } else {
+                out.extend_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
     out
 }
 
@@ -234,6 +313,9 @@ fn refresh_server_demand() {
     *RELAY_DEMAND.lock() = Some(agg);
     RELAY_PREVIEW.store(want_preview, Ordering::Release);
     CLIENT_COUNT.store(list.iter().filter(|c| c.alive.load(Ordering::Relaxed)).count(), Ordering::Relaxed);
+    if agg.camera {
+        engine::notify_demand();
+    }
 }
 
 fn broadcast(kind: u8, payload: &[u8], only_preview: bool) {
@@ -280,10 +362,15 @@ pub fn run_relay_server() -> i32 {
 }
 
 pub fn run_relay_server_at(sock: &Path) -> i32 {
+    log("cam-relay: starting relay server");
     // Set Accessory activation policy so macOS shows no Dock icon.
     set_accessory_policy();
     if let Some(dir) = sock.parent() {
         let _ = std::fs::create_dir_all(dir);
+    }
+    if UnixStream::connect(sock).is_ok() {
+        log("cam-relay: server already running, exiting");
+        return 0;
     }
     let _ = std::fs::remove_file(sock);
     let listener = match UnixListener::bind(sock) {
@@ -295,10 +382,14 @@ pub fn run_relay_server_at(sock: &Path) -> i32 {
     };
     let _ = listener.set_nonblocking(true);
     RELAY_ACTIVE.store(true, Ordering::Release);
-    *RELAY_DEMAND.lock() = Some(Demand::default());
+    // Warm up camera, perception and preview immediately in parallel with the
+    // AU client handshake instead of waiting for the first KIND_DEMAND frame.
+    *RELAY_DEMAND.lock() = Some(Demand { camera: true, perception: true });
+    RELAY_PREVIEW.store(true, Ordering::Release);
 
     let sub: Arc<dyn SignalSubscriber> = Arc::new(RelaySubscriber);
     let eng = engine::engine();
+    engine::notify_demand();
     engine::Engine::subscribe(&sub);
     engine::perception::start();
     log(&format!("cam-relay: listening on {}", sock.display()));
@@ -311,8 +402,12 @@ pub fn run_relay_server_at(sock: &Path) -> i32 {
 
     loop {
         while let Ok((stream, _)) = listener.accept() {
+            // macOS inherits O_NONBLOCK from the listener onto accepted sockets;
+            // switch back to blocking so SO_RCVTIMEO/SO_SNDTIMEO apply to large
+            // preview frames instead of failing with WouldBlock at 8 KiB.
+            let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
             let reader_stream = match stream.try_clone() {
                 Ok(s) => s,
                 Err(_) => continue,
@@ -364,7 +459,8 @@ pub fn run_relay_server_at(sock: &Path) -> i32 {
             break;
         }
 
-        std::thread::sleep(Duration::from_millis(16));
+        let sleep_ms = if CLIENT_COUNT.load(Ordering::Acquire) == 0 { 5 } else { 16 };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     }
 
     let _ = std::fs::remove_file(sock);
@@ -432,32 +528,38 @@ fn find_helper_app() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn launch_helper(app: &Path) -> bool {
+enum ConnectErr {
+    NoHelper,
+    Unreachable,
+}
+
+fn launch_helper(app: &Path, sock: &Path) -> bool {
+    write_relay_request(sock);
     log(&format!("cam-relay: launching helper {}", app.display()));
     std::process::Command::new("/usr/bin/open")
-        .args(["-g", "-a"])
+        .args(["-n", "-g", "-a"])
         .arg(app)
         .args(["--args", "--camera-relay"])
         .status()
         .is_ok_and(|s| s.success())
 }
 
-fn connect_or_launch(sock: &Path) -> Option<UnixStream> {
+fn connect_or_launch(sock: &Path) -> Result<UnixStream, ConnectErr> {
     if let Ok(s) = UnixStream::connect(sock) {
-        return Some(s);
+        return Ok(s);
     }
-    let app = find_helper_app()?;
-    if !launch_helper(&app) {
-        return None;
+    let app = find_helper_app().ok_or(ConnectErr::NoHelper)?;
+    if !launch_helper(&app, sock) {
+        return Err(ConnectErr::Unreachable);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if let Ok(s) = UnixStream::connect(sock) {
-            return Some(s);
+            return Ok(s);
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
-    None
+    Err(ConnectErr::Unreachable)
 }
 
 /// Runs in the Logic Pro AU when the host declares no camera permission.
@@ -466,20 +568,40 @@ fn connect_or_launch(sock: &Path) -> Option<UnixStream> {
 pub fn run_client(shared: Arc<EngineShared>) {
     let sock = socket_path();
     let mut attempts = 0u32;
+    let mut logged_no_helper = false;
     loop {
-        let Some(mut stream) = connect_or_launch(&sock) else {
-            attempts += 1;
-            log(&format!("cam-relay: helper unreachable (attempt {attempts})"));
-            if attempts >= 2 {
-                *shared.auth_status.lock() = NO_HOST_ACCESS.into();
-                return;
+        while !engine::engine().demand().camera {
+            engine::wait_demand(Duration::from_millis(250));
+        }
+        {
+            let mut st = shared.auth_status.lock();
+            if *st != "notDetermined" && *st != "denied" && *st != "restricted" {
+                *st = "starting".into();
             }
-            std::thread::sleep(Duration::from_secs(1));
-            continue;
+        }
+        let mut stream = match connect_or_launch(&sock) {
+            Ok(s) => s,
+            Err(ConnectErr::NoHelper) => {
+                *shared.auth_status.lock() = NO_HOST_ACCESS.into();
+                if !logged_no_helper {
+                    log("cam-relay: helper app not found");
+                    logged_no_helper = true;
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                continue;
+            }
+            Err(ConnectErr::Unreachable) => {
+                attempts += 1;
+                log(&format!("cam-relay: helper unreachable (attempt {attempts}), retrying"));
+                let wait_s = attempts.min(3) as u64;
+                std::thread::sleep(Duration::from_secs(wait_s));
+                continue;
+            }
         };
         attempts = 0;
+        logged_no_helper = false;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
         log("cam-relay: connected to helper");
 
         let mut writer = match stream.try_clone() {
@@ -590,6 +712,68 @@ mod tests {
             }
         }
         assert!(h.join().unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_request_file_round_trip() {
+        let dir = std::env::temp_dir().join(format!("synthexis-relay-req-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("cam-relay.sock");
+        assert!(!consume_relay_request(&sock));
+        write_relay_request(&sock);
+        assert!(consume_relay_request(&sock));
+        assert!(!consume_relay_request(&sock));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_preview_keeps_720p_and_caps_1080p() {
+        let p720 = Preview { w: 1280, h: 720, rgba: vec![12; 1280 * 720 * 4] };
+        let dec720 = decode_preview(&encode_preview(&p720)).expect("decode 720p");
+        assert_eq!((dec720.w, dec720.h, dec720.rgba.len()), (1280, 720, 1280 * 720 * 4));
+
+        let p1080 = Preview { w: 1920, h: 1080, rgba: vec![34; 1920 * 1080 * 4] };
+        let dec1080 = decode_preview(&encode_preview(&p1080)).expect("decode 1080p");
+        assert_eq!((dec1080.w, dec1080.h, dec1080.rgba.len()), (1280, 720, 1280 * 720 * 4));
+    }
+
+    #[test]
+    fn large_preview_frame_over_nonblocking_listener_accept() {
+        let dir = std::env::temp_dir().join(format!("synthexis-relay-big-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("big.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        listener.set_nonblocking(true).expect("set_nonblocking");
+
+        let sock_c = sock.clone();
+        let client = std::thread::spawn(move || {
+            let mut c = UnixStream::connect(&sock_c).expect("connect");
+            c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            let (kind, payload) = read_frame(&mut c).expect("read_frame");
+            assert_eq!(kind, KIND_PREVIEW);
+            let p = decode_preview(&payload).expect("decode");
+            (p.w, p.h, p.rgba.len())
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut accepted = None;
+        while Instant::now() < deadline {
+            if let Ok((s, _)) = listener.accept() {
+                accepted = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut s = accepted.expect("accepted");
+        s.set_nonblocking(false).expect("blocking");
+        s.set_write_timeout(Some(Duration::from_secs(5))).expect("write timeout");
+        let frame = Preview { w: 1280, h: 720, rgba: vec![0x7a; 1280 * 720 * 4] };
+        write_frame(&mut s, KIND_PREVIEW, &encode_preview(&frame)).expect("write large preview");
+        drop(s);
+
+        assert_eq!(client.join().expect("client join"), (1280, 720, 1280 * 720 * 4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

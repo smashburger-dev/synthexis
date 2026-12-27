@@ -2,6 +2,18 @@
 
 synthexis for FL Studio, Ableton Live 12 and Logic Pro on macOS (Apple Silicon): VST3, CLAP and Audio Unit. Downloads on the [releases page](https://github.com/smashburger-dev/synthexis/releases).
 
+## 0.2.1 (2026-12-27)
+
+Fixes Logic Pro camera relay, speeds up camera and plugin startup, pre-checks camera permission for `synthexis.app` during install, and hardens the Ableton Live 12 bridge.
+
+Fixed:
+- **Logic Pro camera relay** (`cam_relay.rs`, `camera.rs`, `lib.rs`, `main.rs`): adds `.relay-request` trigger file, installed-helper path detection, singleton check, and `open -n -g -a` so LaunchServices dropping `--camera-relay` can no longer launch the standalone GUI instead of the relay server. Calls `set_nonblocking(false)` on accepted Unix sockets (macOS inherits `O_NONBLOCK` from the listener, which dropped the first 1280x720 preview at 8 KiB). Retries relay connection and permission status changes without bailing out to `NO_HOST_ACCESS`. Raises `MAX_FRAME` to 32 MB, scales 1080p socket previews to 1280x720, and skips duplicate CoreML loading inside the Logic AU host.
+- **Ableton Live 12 Remote Script and CoreMIDI retry** (`plugin/live/synthexis_bridge/bridge.py`, `test_bridge.py`, `fl.rs`): compares devices with `==` instead of `is` for Boost.Python wrappers, emits `hello` in `port_settings_changed()` and `refresh_state()`, adds `receive_midi_chunk()` and a bounded SysEx deframer, lowers `PAGE_MAX` to 4000 bytes, adds recursive rack/chain/name listeners, keeps multiple instruments on one track unique, matches `"synthexis (VST3)"` as self, cleans up gestures on write errors, and retries occupied CoreMIDI ports every 2 s in `fl.rs`.
+
+Changed:
+- **Faster startup** (`engine/mod.rs`, `editor.rs`, `engine/camera.rs`, `cam_relay.rs`): adds a `Condvar` demand wakeup so opening the plugin window wakes the camera thread immediately instead of waiting up to 250 ms. Replaces deprecated `AVCaptureDevice::devices()` scanning with `defaultDeviceWithDeviceType_mediaType_position` for the built-in wide-angle camera. Warms up relay capture and perception in parallel with the client handshake, sleeps 5 ms while waiting for the first relay client, and polls `UnixStream::connect` every 25 ms.
+- **Installer permission pre-check** (`install.command`, `install.sh`, `main.rs`, `lib.rs`): runs `synthexis.app --request-camera-permission` (backed by `.permission-request`) during install so Logic Pro opens without an extra camera prompt. FL Studio and Ableton Live still bind macOS TCC camera permission to their own app bundles and ask once per DAW.
+
 ## 0.2.0 (2026-12-27)
 
 Support for FL Studio, Ableton Live 12 and Logic Pro, read-only `mmap` and Accelerate runtime, full 1280x720 camera preview, and parser v13.
