@@ -1,8 +1,8 @@
 #!/bin/bash
 # Installs the synthexis release on this Mac: the VST3, CLAP and AU plug-ins,
 # the camera relay app (for Logic Pro), the perception models, the FL Studio
-# device script, the Ableton Live 12 Remote Script, the Logic Pro MIDI device
-# script, and the sentence parser (downloaded once, about 320 MB).
+# device script, the Ableton Live 12 Remote Script, and the sentence parser
+# (downloaded once, about 320 MB).
 # Run it with FL Studio, Ableton Live and Logic Pro closed.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -77,18 +77,11 @@ if [ -d "$HOME/Music/Ableton" ] || ls -d "/Applications/Ableton Live"* >/dev/nul
     echo "installed the Ableton Live Remote Script -> $LIVE_RS"
 fi
 
-if [ -d "/Applications/Logic Pro.app" ]; then
-    LOGIC_DS="$HOME/Library/Application Support/MIDI Device Scripts/synthexis/synthexis.device"
-    mkdir -p "$LOGIC_DS"
-    cp logic/synthexis.device/config.lua "$LOGIC_DS/"
-    echo "installed the Logic Pro MIDI Device Script -> $LOGIC_DS"
-fi
-
 SYNTHEXIS_ASSISTANT=release SYNTHEXIS_DATA=/nonexistent ./assistant/install.sh \
     || echo "sentence parser not installed (no internet?). Run install.command again later."
 
 echo
 echo "Done. Next steps per DAW:"
 echo "  FL Studio:    add synthexis from the plug-in list and allow camera access."
-echo "  Ableton Live: Settings > Link, Tempo & MIDI -> Control Surface 'synthexis_bridge' (In/Out 'synthexis')."
-echo "  Logic Pro:    load synthexis (AU Instrument). Camera permission was pre-checked during install; use Cmd+L + Learn for knobs."
+echo "  Ableton Live: Load synthexis on a track first, then in Settings > Link, Tempo & MIDI pick 'synthexis_bridge' (In/Out 'synthexis')."
+echo "  Logic Pro:    load synthexis (AU Instrument). Camera permission was pre-checked during install; use Cmd+L + Bind CC for knobs."

@@ -29,8 +29,8 @@ synthexis has no synth of its own. It drives instruments and effects in FL Studi
 **[Download synthexis for macOS (Apple Silicon)](https://github.com/smashburger-dev/synthexis/releases/latest)**. Quit FL Studio, Ableton Live and Logic Pro, unzip, and double-click `install.command` (if macOS blocks it, right-click and choose Open). It installs VST3, CLAP, AU, the camera relay app, local models and all three DAW bridges, then downloads the sentence parser once (about 320 MB).
 
 - **FL Studio:** add synthexis from the plug-in list and allow camera access. The bridge links automatically.
-- **Ableton Live 12:** in Settings > Link, Tempo & MIDI, select Control Surface `synthexis_bridge` with Input and Output `synthexis`, then load synthexis as a VST3 instrument.
-- **Logic Pro:** load synthexis as an AU Instrument. `install.command` pre-checks camera permission for `synthexis.app` so Logic opens without an extra prompt. On any parameter route, press `Cmd+L` in Logic, click a knob, then click Learn in synthexis.
+- **Ableton Live 12:** load synthexis as a VST3 instrument on a track first so its `synthexis` MIDI port exists, then in Settings > Link, Tempo & MIDI select Control Surface `synthexis_bridge` with Input and Output `synthexis`.
+- **Logic Pro:** load synthexis as an AU Instrument. `install.command` pre-checks camera permission for `synthexis.app` so Logic opens without an extra prompt. On any route click `Bind CC`, press `Cmd+L` in Logic, touch a knob on any track, and choose Keep Both (`Beide behalten`). One instance drives parameters across tracks.
 
 Binaries are ad-hoc signed, not notarized; `install.command` clears the quarantine flag. History: [CHANGELOG.md](CHANGELOG.md). Building from source: [plugin/README.md](plugin/README.md).
 
@@ -38,15 +38,12 @@ Binaries are ad-hoc signed, not notarized; `install.command` clears the quaranti
 
 | | FL Studio | Ableton Live 12 | Logic Pro |
 |---|---|---|---|
-| Plugin format | VST3, CLAP | VST3 | Audio Unit (`aumu`) |
-| Camera | inside plugin | inside plugin | via `synthexis.app` camera relay |
-| Plugin & focus sync | automatic (device script) | automatic (Remote Script) | catalog picker (87 stock + Audio Units) |
-| Parameter automation | direct REC events | Remote Script gestures (`begin`/`end_gesture`) | MIDI CC via `Cmd+L` Learn button |
-| Stock plugin labels | 56 effects, 99/106 writable ([probe](probes/fl-stock-plugins/RESULT.md)) | 71 devices, 2,421 params ([probe](probes/ableton-stock/RESULT.md)) | 87 plug-ins, 1,744 controls ([probe](probes/logic-stock/RESULT.md)) |
-| MIDI parts | direct to any channel | `"synthexis notes"` + plugin MIDI out | `"synthexis notes"` + plugin MIDI out |
-| Status | tested in FL Studio 2026 | Remote Script + MIDI built | AU + camera relay + Learn built |
+| Format | VST3, CLAP | VST3 | Audio Unit (`aumu`) |
+| Parameter control | automatic REC events | automatic Remote Script (`protocol 5`) | `Bind CC` + `Cmd+L` (`Keep Both`), cross-track |
+| Stock plugin labels | 56 effects ([probe](probes/fl-stock-plugins/RESULT.md)) | 71 devices ([probe](probes/ableton-stock/RESULT.md)) | 87 plug-ins ([probe](probes/logic-stock/RESULT.md)) |
+| Status | live-verified (FL Studio 2026) | live-verified (Live 12.4.17, [probe](probes/ableton-live/RESULT.md)) | live-verified (Logic 12.4, [probe](probes/logic-osc/RESULT.md)) |
 
-In every DAW, the 32 `Signal 1..32` macro parameters can also be automated directly. Override DAW detection in Settings (`Auto | FL | Live | Logic`).
+All three DAWs support MIDI parts (`"synthexis notes"` + plugin MIDI out), 32 automatable `Signal 1..32` macro parameters, and manual DAW selection in Settings (`Auto | FL | Live | Logic`). Logic Pro runs the camera through the `synthexis.app` relay.
 
 ## What you can play
 

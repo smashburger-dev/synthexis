@@ -2,6 +2,24 @@
 
 synthexis for FL Studio, Ableton Live 12 and Logic Pro on macOS (Apple Silicon): VST3, CLAP and Audio Unit. Downloads on the [releases page](https://github.com/smashburger-dev/synthexis/releases).
 
+## 0.2.2 (2026-12-27)
+
+Fixes text input focus inside Logic Pro and Ableton Live 12, completes live end-to-end verification in both DAWs, improves Logic Learn UX, removes the broken Logic Lua script, and adds cross-DAW stock plugin parameter class fallbacks.
+
+Fixed:
+- **Keyboard shortcut hijacking in DAWs** (`editor.rs`): adds `SynthexisKeyProxy` (`NSTextView` subclass) that claims `firstResponder` while typing in the sentence field so Logic Pro and Ableton Live shortcuts do not intercept keystrokes (`m`, `x`, `s`, `a`, `c`, Space).
+- **Logic Pro discovery, Learn UX and CC output** (`logic.rs`, `edges.rs`, `fingers.rs`, `fingers/graph.rs`, `head_ui.rs`, `sentence.rs`, `i18n.rs`): stores parameter `index` on `NodeTarget::Param`, shows `Bind CC` and the `Cmd+L` / Keep Both (`Beide behalten`) guide on pending and active unlearned routes across the strip, Hands, Finger, and Head views, bumps Learn duration to 6000 ms, and logs CC-out summaries.
+- **Removed obsolete Logic Lua device script** (`plugin/install.sh`, `plugin/release/install.command`, `plugin/release/pack.sh`): stops copying and packaging `logic/synthexis.device/config.lua`.
+- **Ableton Live 12 Remote Script ports and idle copy** (`plugin/live/synthexis_bridge/__init__.py`, `i18n.rs`, `sentence.rs`): declares `port_name="synthexis"` and `mac_name="synthexis"` on both `inport` and `outport`, updates `ableton_no_answer` to note loading `synthexis` on a track first, and adds `ableton_click_plugin` (`"Click a device in Ableton"` / `"Klicke in Ableton ein Gerät an"`).
+- **Cross-DAW stock plugin class fallbacks** (`plugin/parser/src/resolve.rs`): adds ordered fallback tiers when an exact parser class is absent (`fx.mix` -> `fx.reverb.mix` / `fx.delay.mix` / `fx.mod.mix`, `pitch` -> `osc.pitch` / `fx.pitch` / `osc.fine`, `env.decay` <-> `fx.reverb.decay`, `filter.cutoff` <-> `fx.eq.freq` / `fx.tone`, `filter.resonance` <-> `fx.eq.q`, `lfo.rate` <-> `fx.mod.rate`, `lfo.amount` <-> `fx.mod.depth` / `mod.amount`, `amp.gain` <-> `osc.level` / `fx.eq.gain`). Specific effect mixes never widen to generic `fx.mix`.
+
+Verified live:
+- **Ableton Live 12.4.17 Trial** (`probes/ableton-live/RESULT.md`): `protocol 5` handshake, open-project Plugin Picker (`A-Reverb`, `B-Delay`), 33 Reverb parameters fetched in `170 ms`, typing without shortcut hijacking, ParamSense (`26 labelled, 7 by param-sense, 218.6 ms`), `55 ms` parser resolution, and live cross-track writes (`Reverb / Decay` driven from default to `5.07 s` -> `3.88 s`).
+- **Logic Pro 12.4** (`probes/logic-osc/RESULT.md`): AUv2 camera relay at `30 fps` (`0 dropped`), live CC output on `"synthexis control"`, `TouchOSC` Bonjour probe documented.
+
+Changed:
+- **README** (`README.md`): simplifies the DAW support table and updates the Ableton Live 12 and Logic Pro setup instructions.
+
 ## 0.2.1 (2026-12-27)
 
 Fixes Logic Pro camera relay, speeds up camera and plugin startup, pre-checks camera permission for `synthexis.app` during install, and hardens the Ableton Live 12 bridge.

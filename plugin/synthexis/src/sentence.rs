@@ -183,6 +183,8 @@ pub struct Sentence {
     seen: u64,
     link: Link,
     targets: Vec<fl::Target>,
+    active_logic: std::collections::HashSet<fl::Key>,
+    logic_search: String,
     fl_loaded: bool,
     focus: Option<fl::Key>,
     got: Option<(fl::Key, fl::Params)>,
@@ -719,12 +721,23 @@ fn hint(s: &Suggestion, t: &Text) -> String {
     }
 }
 
-/// Compact Logic Pro MIDI Learn / wiggle button next to a parameter route.
+/// Compact Logic Pro MIDI Learn / Bind button next to a parameter route.
 pub(crate) fn learn_button(ui: &mut Ui, b: &fl::Bridge, plugin: &fl::Key, index: u32, t: &Text) {
-    let Some((ch, cc, learning)) = b.cc_info(plugin, index) else { return };
-    let label = if learning { fill(t.learning_btn, &[&cc]) } else { t.learn_btn.to_string() };
+    let Some((ch, cc, learning, learned)) = b.cc_info(plugin, index) else { return };
+    let label = if learning {
+        fill(t.learning_btn, &[&cc])
+    } else if !learned {
+        fill(t.logic_bind_btn, &[&cc])
+    } else {
+        fill(t.logic_bound_btn, &[&ch, &cc])
+    };
     let hover = fill(t.learn_hover, &[&ch, &cc]);
-    if glass::quiet(ui, &label).on_hover_text(hover).clicked() {
+    let resp = if learning || !learned {
+        ui.add(egui::Button::new(RichText::new(&label).size(Tok::BODY).color(Color32::from_rgb(255, 200, 120))).frame(true))
+    } else {
+        glass::quiet(ui, &label)
+    };
+    if resp.on_hover_text(hover).clicked() {
         if learning {
             b.stop_learn();
         } else {
@@ -783,6 +796,8 @@ impl Sentence {
             seen: u64::MAX,
             link: Link::Waiting,
             targets: Vec::new(),
+            active_logic: std::collections::HashSet::new(),
+            logic_search: String::new(),
             fl_loaded: false,
             focus: None,
             got: None,
@@ -978,6 +993,7 @@ impl Sentence {
                 self.seen = v.gen;
                 self.link = v.link.clone();
                 self.targets = v.targets.clone();
+                self.active_logic = v.active_logic.clone();
                 self.fl_loaded = v.loaded;
                 self.focus = v.focus.clone();
                 self.got = v.params.clone();
@@ -1075,14 +1091,59 @@ impl Sentence {
             .collect()
     }
 
+    /// Logic Pro picker groups: either top search matches across all 991
+    /// plugins, or compact "In this project" (live AUs + AX windows + learned)
+    /// plus 10 common Logic stock plug-ins.
+    fn logic_picker_groups(&self, t: &Text, current: Option<&fl::Key>) -> Vec<(String, Vec<&fl::Target>)> {
+        let q = self.logic_search.trim().to_lowercase();
+        if !q.is_empty() {
+            let mut hits: Vec<(u8, &fl::Target)> = self
+                .targets
+                .iter()
+                .filter_map(|tg| {
+                    let low = tg.key.plugin.to_lowercase();
+                    if low.starts_with(&q) {
+                        Some((0, tg))
+                    } else if low.contains(&q) {
+                        Some((1, tg))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.plugin.cmp(&b.1.key.plugin)));
+            hits.truncate(24);
+            let rows: Vec<&fl::Target> = hits.into_iter().map(|(_, tg)| tg).collect();
+            return if rows.is_empty() { Vec::new() } else { vec![(t.logic_search_hint.trim_end_matches('…').to_string(), rows)] };
+        }
+        let mut in_proj: Vec<&fl::Target> = self
+            .targets
+            .iter()
+            .filter(|tg| self.active_logic.contains(&tg.key) || current == Some(&tg.key))
+            .collect();
+        in_proj.sort_by(|a, b| a.key.plugin.cmp(&b.key.plugin));
+        const POPULAR: &[&str] = &[
+            "Alchemy", "Channel EQ", "ChromaVerb", "Compressor", "Delay Designer",
+            "ES2", "Retro Synth", "Sampler", "Space Designer", "Tape Delay",
+        ];
+        let mut pop: Vec<&fl::Target> = self
+            .targets
+            .iter()
+            .filter(|tg| POPULAR.iter().any(|p| p.eq_ignore_ascii_case(&tg.key.plugin)) && !in_proj.iter().any(|x| x.key == tg.key))
+            .collect();
+        pop.sort_by(|a, b| a.key.plugin.cmp(&b.key.plugin));
+        let mut groups = Vec::new();
+        if !in_proj.is_empty() {
+            groups.push((t.logic_in_project.to_string(), in_proj));
+        }
+        if !pop.is_empty() {
+            groups.push((t.logic_popular.to_string(), pop));
+        }
+        groups
+    }
+
     /// The plugin picker, `size` big (R4): the pinned plugin's name, the
-    /// followed one's in the placeholder alpha, else "Plugin picker". It
-    /// opens upward over the camera (spec v3 2.7): "Follow FL's focus",
-    /// then one group per mixer track in columns of at most
-    /// `PICK_COL_ROWS` rows (fewer when the camera leaves less room), a
-    /// track kept in one column where it fits; the columns scroll
-    /// sideways when they are wider than the window. The first row
-    /// follows FL's focus again; any other row pins.
+    /// followed one's in the placeholder alpha, else "Plugin picker".
     pub fn picker_ui(&mut self, ui: &mut Ui, size: Vec2, pin: &RwLock<String>) {
         let t = i18n::text(self.lang);
         let pinned = fl::Key::parse(&pin.read());
@@ -1097,28 +1158,38 @@ impl Sentence {
         let button = glass::picker_button(ui, id, size, &shown, placeholder, &hover);
         self.picker_button = button.rect;
         let current = pinned.clone().or_else(|| self.want.clone());
-        let groups = self.picker_groups();
         let is_logic = self.bridge.is_some_and(|b| b.host() == crate::host::Host::Logic);
+        let pop_id = id.with("popup");
+        let pop_open = ui.memory(|m| m.is_popup_open(pop_id));
+        if !pop_open && !self.logic_search.is_empty() {
+            self.logic_search.clear();
+        }
+        let mut search_buf = self.logic_search.clone();
+        let groups = if is_logic {
+            self.logic_picker_groups(t, current.as_ref())
+        } else {
+            self.picker_groups()
+        };
         let sizes: Vec<(bool, usize)> = if is_logic {
             groups.iter().map(|g| (true, g.1.len())).collect()
         } else {
             std::iter::once((false, 1)).chain(groups.iter().map(|g| (true, g.1.len()))).collect()
         };
         let pad = 2.0 * glass::POP_PAD_PT;
+        let search_extra = if is_logic { Tok::CTRL_H + 6.0 } else { 0.0 };
         // a full column decides the side, here and in `popup`
-        let want = PICK_COL_ROWS as f32 * Tok::POP_ROW_H + pad;
+        let want = PICK_COL_ROWS as f32 * Tok::POP_ROW_H + pad + search_extra;
         let room = glass::place(button.rect, size.x, want, glass::popup_window(ui.ctx()), glass::Open::Up).max_h;
-        let cap = (((room - pad) / Tok::POP_ROW_H).floor().max(0.0) as usize).clamp(2, PICK_COL_ROWS);
+        let cap = (((room - pad - search_extra) / Tok::POP_ROW_H).floor().max(0.0) as usize).clamp(2, PICK_COL_ROWS);
         let cols = glass::columns(&sizes, cap);
         let n = cols.len().max(1) as f32;
-        let w = (n * PICK_COL_W + (n - 1.0) * Tok::GAP + pad).max(size.x).max(glass::POP_MIN_W);
+        let w = (n * PICK_COL_W + (n - 1.0) * Tok::GAP + pad).max(size.x).max(if is_logic { 280.0 } else { glass::POP_MIN_W });
         let col_h = cap.min(cols.iter().map(Vec::len).max().unwrap_or(1)) as f32 * Tok::POP_ROW_H;
         let seps = glass::col_seps(&cols);
         // Left/Right page the columns while the list is open (the keys go
         // nowhere else then); last frame's offset and room decide where to
-        let pop_id = id.with("popup");
         let hx = pop_id.with("hx");
-        let dir = if ui.memory(|m| m.is_popup_open(pop_id)) {
+        let dir = if pop_open && !is_logic {
             ui.input_mut(|i| i32::from(i.consume_key(Modifiers::NONE, Key::ArrowRight)) - i32::from(i.consume_key(Modifiers::NONE, Key::ArrowLeft)))
         } else {
             0
@@ -1126,6 +1197,11 @@ impl Sentence {
         let (last_x, max_x) = ui.data(|d| d.get_temp::<(f32, f32)>(hx)).unwrap_or((0.0, 0.0));
         let set_x = ui.data(|d| d.get_temp::<f32>(pop_id.with("hx-shot"))).map(|x| x.clamp(0.0, max_x)).or((dir != 0).then(|| glass::col_step(last_x, dir, PICK_COL_W + Tok::GAP, max_x)));
         let choice = glass::popup(ui, id, &button, glass::Open::Up, w, want, f32::INFINITY, |ui, inner_h| {
+            if is_logic {
+                glass::text_field(ui, pop_id.with("search"), &mut search_buf, (w - pad).max(160.0), t.logic_search_hint);
+                ui.add_space(6.0);
+            }
+            let inner_h = (inner_h - search_extra).max(Tok::POP_ROW_H);
             let fits = col_h <= inner_h + 0.5;
             ui.style_mut().always_scroll_the_only_direction = true;
             let mut area = egui::ScrollArea::new([true, !fits]).max_height(inner_h).auto_shrink([false, true]);
@@ -1202,8 +1278,11 @@ impl Sentence {
         .flatten();
         if let Some(c) = choice {
             ui.memory_mut(|m| m.close_popup());
+            self.logic_search.clear();
             *pin.write() = c.map(|k| k.id()).unwrap_or_default();
             self.pick_note = PickNote::None;
+        } else if is_logic && search_buf != self.logic_search {
+            self.logic_search = search_buf;
         }
     }
 
@@ -1231,6 +1310,7 @@ impl Sentence {
             _ if self.bridge.is_none() => String::new(),
             Link::Up if self.fl_loaded && self.targets.is_empty() => t.fl_no_plugins.to_string(),
             Link::Up if self.want.is_none() && host == crate::host::Host::Logic => t.logic_picker_note.to_string(),
+            Link::Up if self.want.is_none() && host == crate::host::Host::Ableton => t.ableton_click_plugin.to_string(),
             Link::Up if self.want.is_none() => t.fl_click_plugin.to_string(),
             Link::Up => self.pick_note.text(t),
             l => link_text(l, host, t).unwrap_or_default(),
@@ -2050,6 +2130,22 @@ impl Sentence {
                 None => {}
             }
         }
+        if let Some(b) = self.bridge.filter(|b| b.host() == crate::host::Host::Logic) {
+            let show_kept = self.routes_open && self.kept.iter().any(in_strip);
+            let has_unlearned = self
+                .pending
+                .iter()
+                .chain(self.kept.iter().filter(|m| show_kept && in_strip(m)))
+                .any(|m| {
+                    m.keys.iter().any(|(_, tg)| match tg {
+                        Target::Param { plugin, index } => b.cc_info(plugin, *index).is_some_and(|(_, _, _, learned)| !learned),
+                        _ => false,
+                    })
+                });
+            if has_unlearned {
+                ui.add(egui::Label::new(RichText::new(t.logic_learn_guide).size(Tok::BODY).color(Color32::from_rgb(255, 200, 120))).wrap());
+            }
+        }
         if !self.routes_open || !self.kept.iter().any(in_strip) {
             return;
         }
@@ -2593,7 +2689,7 @@ impl Sentence {
         match target {
             Target::Param { plugin, index } => {
                 let shown = fl::Key { at: plugin.at, plugin: m.key.as_ref().map_or_else(|| plugin.plugin.clone(), |k| k.plugin.clone()) };
-                NodeTarget::Param { plugin: names.label(&shown, i18n::text(self.lang)), name: param_name(&m.route, *index), inst: plugin.id() }
+                NodeTarget::Param { plugin: names.label(&shown, i18n::text(self.lang)), name: param_name(&m.route, *index), inst: plugin.id(), index: *index }
             }
             Target::Macro(n) => NodeTarget::Macro(*n),
             Target::Part { id, .. } => {
@@ -4270,15 +4366,15 @@ mod tests {
         h.s.keep_now();
         assert_eq!(writer.assigned().len(), 2);
         let edges = |h: &Harness| h.s.routing().edges.into_iter().map(|e| (e.signal, e.target, e.pending)).collect::<Vec<_>>();
-        let p = |name: &str| NodeTarget::Param { plugin: "Topos".into(), name: name.into(), inst: topos.id() };
+        let p = |name: &str, index: u32| NodeTarget::Param { plugin: "Topos".into(), name: name.into(), inst: topos.id(), index };
         let left = "cam0.hand.L.openness";
         // a parameter of the same plugin
         let to = Found::Param { key: topos.id(), index: 30, name: "Filter 1 Freq".into() };
-        assert_eq!(h.s.retarget_kept(left, &p("P12"), &to), 1);
+        assert_eq!(h.s.retarget_kept(left, &p("P12", 12), &to), 1);
         let now = edges(&h);
-        assert!(now.contains(&(left.into(), p("Filter 1 Freq"), false)), "{now:?}");
-        assert!(now.contains(&("cam0.hand.R.openness".into(), p("P12"), false)), "the right hand stays: {now:?}");
-        assert!(!now.contains(&(left.into(), p("P12"), false)), "{now:?}");
+        assert!(now.contains(&(left.into(), p("Filter 1 Freq", 30), false)), "{now:?}");
+        assert!(now.contains(&("cam0.hand.R.openness".into(), p("P12", 12), false)), "the right hand stays: {now:?}");
+        assert!(!now.contains(&(left.into(), p("P12", 12), false)), "{now:?}");
         assert_eq!(writer.assigned().len(), 2, "one engine route in place of the other");
         assert!(writer.assigned().iter().all(|(_, pending, _)| !pending));
         let line = h.s.kept.iter().find(|m| m.keys.iter().any(|(s, _)| s == left));
@@ -4291,16 +4387,16 @@ mod tests {
         assert!(running.contains(&(left.into(), Target::Param { plugin: topos.clone(), index: 30 })), "{running:?}");
         assert_eq!(running.len(), 2, "{running:?}");
         // another movement on the right hand
-        assert_eq!(h.s.retarget_kept("cam0.hand.R.openness", &p("P12"), &Found::Move("pinch".into())), 1);
+        assert_eq!(h.s.retarget_kept("cam0.hand.R.openness", &p("P12", 12), &Found::Move("pinch".into())), 1);
         let now = edges(&h);
-        assert!(now.contains(&("cam0.hand.R.pinch".into(), p("P12"), false)), "{now:?}");
+        assert!(now.contains(&("cam0.hand.R.pinch".into(), p("P12", 12), false)), "{now:?}");
         assert!(!now.iter().any(|(s, ..)| s == "cam0.hand.R.openness"), "{now:?}");
         // a Signal
-        assert_eq!(h.s.retarget_kept(left, &p("Filter 1 Freq"), &Found::Macro(11)), 1);
+        assert_eq!(h.s.retarget_kept(left, &p("Filter 1 Freq", 30), &Found::Macro(11)), 1);
         assert!(edges(&h).contains(&(left.into(), NodeTarget::Macro(11), false)), "{:?}", edges(&h));
         assert_eq!(writer.assigned().len(), 2);
         // nothing kept there: nothing changes
-        assert_eq!(h.s.retarget_kept("cam0.hand.L.y", &p("P12"), &Found::Macro(2)), 0);
+        assert_eq!(h.s.retarget_kept("cam0.hand.L.y", &p("P12", 12), &Found::Macro(2)), 0);
         assert_eq!(edges(&h).len(), 2);
     }
 
@@ -4493,7 +4589,7 @@ mod tests {
         assert_eq!(h.s.routing(), Routing::default());
         h.s.apply(reply("map", &[], vec![hand_route("left", 12)]), Some(&topos));
         let r = h.s.routing();
-        let p12 = NodeTarget::Param { plugin: "Topos".into(), name: "P12".into(), inst: topos.id() };
+        let p12 = NodeTarget::Param { plugin: "Topos".into(), name: "P12".into(), inst: topos.id(), index: 12 };
         assert_eq!(r.edges.iter().map(|e| (e.target.clone(), e.pending)).collect::<Vec<_>>(), [(p12.clone(), true)]);
         assert!(r.edges.iter().all(|e| e.signal.starts_with("cam0.hand.") && e.signal.ends_with("openness")), "{:?}", r.edges);
         assert!(r.focus && r.batch != 0, "{r:?}");
@@ -4522,7 +4618,7 @@ mod tests {
         let mut h = Harness::new();
         h.s.writer = Some(Writer::new(Arc::new(crate::params::SynthexisParams::default())));
         h.s.apply(reply("map", &[], vec![hand_route("left", 12)]), Some(&a));
-        let p = |plugin: &str, k: &fl::Key| NodeTarget::Param { plugin: plugin.into(), name: "P12".into(), inst: k.id() };
+        let p = |plugin: &str, k: &fl::Key| NodeTarget::Param { plugin: plugin.into(), name: "P12".into(), inst: k.id(), index: 12 };
         let targets = |h: &Harness| h.s.routing().edges.into_iter().map(|e| e.target).collect::<Vec<_>>();
         assert_eq!(targets(&h), [p("Serum 2", &a)], "one instance: the bare name");
         assert!(h.s.pending[0].line_in(&h.s.names(), &i18n::EN).contains("-> Serum 2 / P12"));
@@ -4552,7 +4648,7 @@ mod tests {
         let r = h.s.face_routing();
         let sigs: Vec<(&str, bool)> = r.edges.iter().map(|e| (e.signal.as_str(), e.pending)).collect();
         assert_eq!(sigs, [("cam0.mouth.open", true), ("cam0.eye.L.closed", true), ("cam0.eye.R.closed", true)], "{:?}", r.edges);
-        assert_eq!(r.edges[0].target, NodeTarget::Param { plugin: "Topos".into(), name: "P14".into(), inst: topos.id() });
+        assert_eq!(r.edges[0].target, NodeTarget::Param { plugin: "Topos".into(), name: "P14".into(), inst: topos.id(), index: 14 });
         assert!(r.focus && r.batch != 0);
         assert!(h.s.routing().edges.iter().all(|e| e.signal.starts_with("cam0.hand.")), "Hands keeps only its own");
         h.s.keep();
@@ -4707,5 +4803,29 @@ mod tests {
         h.frame(vec![]);
         assert!(h.find("obere Wand -> Serum 2 / Filter 1 Freq").is_some());
         assert!(h.find("top wall").is_none());
+    }
+
+    #[test]
+    fn logic_pending_route_shows_bind_button_and_guide_immediately() {
+        let dir = std::env::temp_dir().join(format!("synthexis-sentence-logic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (st, _rx) = crate::logic::LogicState::new(dir.join("logic_cc.json"));
+        let b = fl::Bridge::detached();
+        b.set_logic_state(Some(st));
+        b.update(|v| {
+            v.host = crate::host::Host::Logic;
+            v.link = fl::Link::Up;
+            v.loaded = true;
+        });
+        let timeless = fl::Key { at: fl::At::Logic { group: 2, slot: 574 }, plugin: "Timeless 3".into() };
+        let mut h = Harness::new();
+        h.s.bridge = Some(b);
+        h.s.writer = Some(Writer::new(Arc::new(crate::params::SynthexisParams::default())));
+        h.s.apply(reply("map", &[], vec![hand_route("left", 279)]), Some(&timeless));
+        h.frame(vec![]);
+        let drawn = texts(&h);
+        assert!(drawn.iter().any(|s| s == "Bind CC16"), "missing Bind CC16: {drawn:?}");
+        assert!(drawn.iter().any(|s| s == i18n::EN.logic_learn_guide), "missing guide: {drawn:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

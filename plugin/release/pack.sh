@@ -24,7 +24,7 @@ mkdir -p "$dist"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-mkdir -p "$stage/models" "$stage/fl" "$stage/live/synthexis_bridge" "$stage/logic/synthexis.device" "$stage/assistant/completion" "$stage/LICENSES"
+mkdir -p "$stage/models" "$stage/fl" "$stage/live/synthexis_bridge" "$stage/assistant/completion" "$stage/LICENSES"
 
 cp -R "$BUNDLED/synthexis.vst3" "$stage/"
 cp -R "$BUNDLED/synthexis.clap" "$stage/"
@@ -37,7 +37,6 @@ done
 
 cp "$plugin_dir/fl/device_synthexis_bridge.py" "$stage/fl/"
 cp "$plugin_dir/live/synthexis_bridge/__init__.py" "$plugin_dir/live/synthexis_bridge/bridge.py" "$stage/live/synthexis_bridge/"
-cp "$plugin_dir/logic/synthexis.device/config.lua" "$stage/logic/synthexis.device/"
 
 cp "$plugin_dir/assistant/install.sh" "$plugin_dir/assistant/parser.release" "$plugin_dir/assistant/NOTICE.txt" "$stage/assistant/"
 cp -R "$plugin_dir/assistant/completion/." "$stage/assistant/completion/"

@@ -239,6 +239,9 @@ pub struct View {
     /// Optional label lookup names per target key (e.g. "ableton:AutoFilter2",
     /// "logic:Alchemy") so stock plugins hit their prefixed known.tsv entries.
     pub lookup: HashMap<Key, String>,
+    /// Live active plugins detected in Logic Pro (loaded AUs, open plugin
+    /// windows when Accessibility is granted, and learned CC bindings).
+    pub active_logic: std::collections::HashSet<Key>,
     /// Channel rack channels (FL), MIDI tracks (Ableton), or MIDI Ch 1..16 (Logic).
     pub channels: Vec<ChannelRow>,
     /// The inventory arrived at least once since the link came up.
@@ -345,9 +348,9 @@ impl Bridge {
         }
     }
 
-    /// Returns `(midi_channel_1based, cc, is_learning_now)` for `(key, index)`
-    /// when Logic Pro mode is active.
-    pub fn cc_info(&self, key: &Key, index: u32) -> Option<(u8, u8, bool)> {
+    /// Returns `(midi_channel_1based, cc, is_learning_now, is_learned)` for
+    /// `(key, index)` when Logic Pro mode is active.
+    pub fn cc_info(&self, key: &Key, index: u32) -> Option<(u8, u8, bool, bool)> {
         self.logic.lock().as_ref().map(|st| st.cc_info(key, index))
     }
 
@@ -376,14 +379,18 @@ impl Bridge {
     pub fn notes(&self, ev: &[(u32, u8, u8)]) {
         let host = self.host();
         if host == crate::host::Host::Fl {
-            self.notes_to(ev, |out| {
+            let up = self.up.load(std::sync::atomic::Ordering::Acquire);
+            self.notes_to(ev, up, |out| {
                 let Some(src) = self.source.lock().clone() else { return };
                 if let Err(e) = src.received(&PacketBuffer::new(0, &frame(&notes_msg(out)))) {
                     log(&format!("fl: notes not sent: {e}"));
                 }
             });
         } else {
-            self.notes_to(ev, |out| {
+            // Ableton Live and Logic Pro emit notes directly via CoreMIDI
+            // "synthexis notes" and native VST3/AU MIDI output, so they do
+            // not wait on a Remote Script link.
+            self.notes_to(ev, true, |out| {
                 if let Some(port) = self.note_port.lock().clone() {
                     port.send_notes(out);
                 }
@@ -392,14 +399,14 @@ impl Bridge {
         }
     }
 
-    /// `notes` with the port as `send`.
-    fn notes_to(&self, ev: &[(u32, u8, u8)], send: impl FnOnce(&[(u32, u8, u8)])) {
+    /// `notes` with explicit `up` gate and the port as `send`.
+    fn notes_to(&self, ev: &[(u32, u8, u8)], up: bool, send: impl FnOnce(&[(u32, u8, u8)])) {
         if ev.is_empty() {
             return;
         }
         // held while sending, so come_up never runs between the two
         let mut held = self.held.lock();
-        let out = hold(&mut held, ev, self.up.load(std::sync::atomic::Ordering::Acquire));
+        let out = hold(&mut held, ev, up);
         if !out.is_empty() {
             send(&out);
         }
@@ -702,7 +709,7 @@ fn run_script_bridge(
         host,
         ports,
         note_port,
-        _note_client: _note_client,
+        _note_client,
         frames,
         opened: Instant::now(),
         next_id: 1,
@@ -1199,9 +1206,9 @@ mod tests {
         let b = Bridge::detached();
         b.come_up(|_| {});
         let mut sent = Vec::new();
-        b.notes_to(&[(2, 60, 100)], |e| sent.extend_from_slice(e));
+        b.notes_to(&[(2, 60, 100)], b.up.load(std::sync::atomic::Ordering::Acquire), |e| sent.extend_from_slice(e));
         b.update(|v| v.link = Link::Down(NO_ANSWER.into()));
-        b.notes_to(&[(2, 60, 0), (2, 62, 90)], |e| sent.extend_from_slice(e));
+        b.notes_to(&[(2, 60, 0), (2, 62, 90)], b.up.load(std::sync::atomic::Ordering::Acquire), |e| sent.extend_from_slice(e));
         assert_eq!(sent, vec![(2, 60, 100), (2, 60, 0)], "the off out, the new on waits");
         let mut msgs = Vec::new();
         b.come_up(|m| msgs.push(m.clone()));
@@ -1215,7 +1222,7 @@ mod tests {
         let mut sent = Vec::new();
         let mut step = |ev: &[(u32, u8, u8)]| {
             let mut s = Vec::new();
-            b.notes_to(ev, |e| s.extend_from_slice(e));
+            b.notes_to(ev, b.up.load(std::sync::atomic::Ordering::Acquire), |e| s.extend_from_slice(e));
             sent.push(s);
         };
         step(&[(2, 60, 100)]);
@@ -1278,5 +1285,16 @@ mod tests {
         for n in ["Cutoff", "CCW Rotation", "Chan 1 Level", "Receive Midi", "Param 3", "1", "MIDI Octaves", "Reserved \u{664}"] {
             assert!(!is_placeholder(n), "{n}");
         }
+    }
+
+    #[test]
+    fn non_fl_notes_are_not_gated_by_script_link() {
+        let b = Bridge::detached();
+        let mut sent = Vec::new();
+        // Even with link down (up = false on Bridge), Ableton/Logic pass up = true.
+        b.notes_to(&[(0, 60, 100)], false, |out| sent.extend_from_slice(out));
+        assert!(sent.is_empty(), "FL mode waits for script link");
+        b.notes_to(&[(0, 64, 100)], true, |out| sent.extend_from_slice(out));
+        assert_eq!(sent, vec![(0, 64, 100)]);
     }
 }
