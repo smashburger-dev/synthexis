@@ -57,7 +57,7 @@ def keep_frac(edit_id: str, frac: float) -> bool:
     return int(h[:8], 16) % 1000 < frac * 1000
 
 
-def kd_loss(model, teachers, x, bio, yin, yout, bio_w, kd, temp):
+def kd_loss(model, teachers, x, bio, yin, yout, bio_w, kd, temp, ls=0.0):
     """Gold CE mixed with KL to the teachers' ensemble distribution, which
     is softmax of the mean member log-softmax (what greedy decodes)."""
     logits, bl = model(x, yin)
@@ -71,12 +71,13 @@ def kd_loss(model, teachers, x, bio, yin, yout, bio_w, kd, temp):
         pb = F.softmax(tb / len(teachers), -1)
 
     def kl(student, target, keep):
-        ls = F.log_softmax(student.float() / temp, -1)
-        k = F.kl_div(ls, target, reduction="none").sum(-1)
+        ls_ = F.log_softmax(student.float() / temp, -1)
+        k = F.kl_div(ls_, target, reduction="none").sum(-1)
         return (k * keep).sum() / keep.sum().clamp(min=1) * temp * temp
 
     l1 = F.cross_entropy(logits.reshape(-1, logits.shape[-1]),
-                         yout.reshape(-1), ignore_index=-100)
+                         yout.reshape(-1), ignore_index=-100,
+                         label_smoothing=ls)
     has_bio = (bio != -100).any()
     l2 = F.cross_entropy(bl.reshape(-1, len(fp.BIO)), bio.reshape(-1),
                          ignore_index=-100) if has_bio else bl.sum() * 0
@@ -86,6 +87,63 @@ def kd_loss(model, teachers, x, bio, yin, yout, bio_w, kd, temp):
     k2 = kl(bl, pb, src)
     loss = (1 - kd) * (l1 + bio_w * l2) + kd * (k1 + bio_w * k2)
     return loss, l1, l2
+
+
+def masked_ce(logits, target, ls=0.0):
+    """Cross-entropy in float32 that ignores both pad targets (-100) and
+    masked pointer positions (logits <= -1e4) when applying label smoothing."""
+    lf = logits.float()
+    flat_l = lf.reshape(-1, lf.shape[-1])
+    flat_t = target.reshape(-1)
+    if ls <= 0.0:
+        return F.cross_entropy(flat_l, flat_t, ignore_index=-100)
+    keep = flat_t != -100
+    if not keep.any():
+        return flat_l.sum() * 0.0
+    valid_l = flat_l[keep]
+    valid_t = flat_t[keep]
+    nll = F.cross_entropy(valid_l, valid_t)
+    # Uniform smooth target ONLY over unmasked positions (avoids -1e9 PAD pointers!).
+    unmasked = (valid_l > -1e4).float()
+    lprobs = F.log_softmax(valid_l, dim=-1)
+    safe_lp = torch.where(unmasked > 0, lprobs, torch.zeros_like(lprobs))
+    smooth = -(safe_lp * unmasked).sum(-1) / unmasked.sum(-1).clamp(min=1.0)
+    return (1.0 - ls) * nll + ls * smooth.mean()
+
+
+def rdrop_loss(model, x, bio, yin, yout, bio_w, wh, ls, rdrop_alpha):
+    """Masked CE with optional label smoothing + safe symmetric R-Drop KL."""
+    has_bio = (bio != -100).any()
+    logits1, bl1 = model(x, yin, wh)
+    l1_a = masked_ce(logits1, yout, ls)
+    l2_a = F.cross_entropy(bl1.float().reshape(-1, len(fp.BIO)),
+                           bio.reshape(-1),
+                           ignore_index=-100) if has_bio else bl1.sum() * 0.0
+    if rdrop_alpha <= 0.0:
+        return l1_a + bio_w * l2_a, l1_a, l2_a
+    logits2, bl2 = model(x, yin, wh)
+    l1_b = masked_ce(logits2, yout, ls)
+    l2_b = F.cross_entropy(bl2.float().reshape(-1, len(fp.BIO)),
+                           bio.reshape(-1),
+                           ignore_index=-100) if has_bio else bl2.sum() * 0.0
+    keep = (yout != -100)
+    if keep.any():
+        v1 = logits1.float()[keep]
+        v2 = logits2.float()[keep]
+        unmasked = (v1 > -1e4) & (v2 > -1e4)
+        v1 = v1.masked_fill(~unmasked, -1e9)
+        v2 = v2.masked_fill(~unmasked, -1e9)
+        lp1 = F.log_softmax(v1, dim=-1)
+        lp2 = F.log_softmax(v2, dim=-1)
+        p1 = torch.where(unmasked, lp1.exp(), torch.zeros_like(lp1))
+        p2 = torch.where(unmasked, lp2.exp(), torch.zeros_like(lp2))
+        diff = torch.where(unmasked, (p1 - p2) * (lp1 - lp2), torch.zeros_like(lp1))
+        kl = 0.5 * diff.sum(-1).mean()
+    else:
+        kl = logits1.sum() * 0.0
+    l1 = 0.5 * (l1_a + l1_b)
+    l2 = 0.5 * (l2_a + l2_b)
+    return l1 + bio_w * l2 + rdrop_alpha * kl, l1, l2
 
 
 def main() -> None:
@@ -116,6 +174,10 @@ def main() -> None:
     ap.add_argument("--kd", type=float, default=0.5)
     ap.add_argument("--kd-t", type=float, default=1.0)
     ap.add_argument("--init", default="")
+    ap.add_argument("--label-smoothing", type=float, default=0.0)
+    ap.add_argument("--rdrop", type=float, default=0.0)
+    ap.add_argument("--select-splits", default="dev",
+                    help="comma list of splits averaged for checkpoint selection")
     a = ap.parse_args()
 
     random.seed(a.seed)
@@ -204,6 +266,18 @@ def main() -> None:
         return a.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * t)))
 
     grammar = fp.Grammar(vocab)
+    select_names = [s.strip() for s in a.select_splits.split(",") if s.strip()]
+    select_data = []
+    for sn in select_names:
+        if sn == "dev":
+            select_data.append((sn, devset))
+        elif sn == "challenge" and chal:
+            select_data.append((sn, chal))
+        elif sn in extra:
+            select_data.append((sn, extra[sn]))
+    if not select_data:
+        select_data = [("dev", devset)]
+    log(f"checkpoint selection splits: {[n for n, _ in select_data]}")
     ema = copy.deepcopy(model)          # weight EMA, scored next to raw
     ema_p, raw_p = list(ema.parameters()), list(model.parameters())
     order, cursor = [], 0
@@ -224,10 +298,12 @@ def main() -> None:
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(a.amp)):
             if teachers:
                 loss, l1, l2 = kd_loss(model, teachers, x, bio, yin, yout,
-                                       a.bio_w, a.kd, a.kd_t)
+                                       a.bio_w, a.kd, a.kd_t,
+                                       ls=a.label_smoothing)
             else:
-                loss, l1, l2 = fp.loss_fn(model, x, bio, yin, yout, a.bio_w,
-                                          wh if a.whash else None)
+                loss, l1, l2 = rdrop_loss(model, x, bio, yin, yout, a.bio_w,
+                                          wh if a.whash else None,
+                                          a.label_smoothing, a.rdrop)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -244,11 +320,19 @@ def main() -> None:
             run.zero_()
         if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
             for kind, m in (("raw", model), ("ema", ema)):
-                met, _ = fp.evaluate(m, grammar, devset, vocab, dev)
-                score = met["route_edit"]["acc"]
-                log(f"eval step {step + 1} {kind} dev exact "
-                    f"{met['exact']['acc']} route_edit {score} "
-                    f"intent {met['intent']['acc']}")
+                scores = []
+                parts = []
+                for sn, sdata in select_data:
+                    met, _ = fp.evaluate(m, grammar, sdata, vocab, dev)
+                    sc = met["route_edit"]["acc"]
+                    scores.append(sc)
+                    parts.append(f"{sn}={sc:.4f}")
+                    if sn == "dev":
+                        dev_met = met
+                score = sum(scores) / len(scores)
+                log(f"eval step {step + 1} {kind} select_mean {score:.4f} "
+                    f"({', '.join(parts)}) dev_exact {dev_met['exact']['acc']} "
+                    f"dev_intent {dev_met['intent']['acc']}")
                 if score > best:
                     best, best_step, best_kind = score, step + 1, kind
                     best_state = {k: v.detach().cpu().clone()

@@ -41,12 +41,22 @@ def main() -> None:
     a = ap.parse_args()
     out_root = DATA / "runtime"
     backbone = None
+    ref_tok_bytes = None
+    ref_hidden = None
     for name in a.run.split(","):
         run = DATA / "train" / "runs" / name
         meta = json.loads((run / "meta.json").read_text())
         cfg = meta["config"]
-        assert backbone in (None, cfg["hf"]), "runs use different backbones"
-        backbone = cfg["hf"]
+        bb_dir = fp.backbone_dir(cfg["hf"])
+        tok_bytes = (bb_dir / "tokenizer.json").read_bytes()
+        bb_cfg = json.loads((bb_dir / "config.json").read_text())
+        if backbone is None:
+            backbone = cfg["hf"]
+            ref_tok_bytes = tok_bytes
+            ref_hidden = bb_cfg["hidden_size"]
+        else:
+            assert tok_bytes == ref_tok_bytes, f"{name}: tokenizer differs from {backbone}"
+            assert bb_cfg["hidden_size"] == ref_hidden, f"{name}: hidden_size differs from {backbone}"
         sd = torch.load(run / "model.f16.pt", map_location="cpu")
         sd = {k: v.contiguous() for k, v in sd.items()}
         out = out_root / name

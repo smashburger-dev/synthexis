@@ -21,7 +21,7 @@ use regex::Regex;
 
 use crate::Item;
 
-pub const NAMES: [&str; 4] = ["conv", "conv10", "pinch", "pronoun"];
+pub const NAMES: [&str; 6] = ["conv", "conv10", "pinch", "pronoun", "dedup", "nopatval"];
 
 const MOVES: [&str; 7] = [
     "S:hand.x",
@@ -69,6 +69,8 @@ pub fn apply(mut frame: Vec<Item>, text: &str, names: &[String]) -> Vec<Item> {
                 }
             }
             "pinch" | "pronoun" => normalize(frame, name),
+            "dedup" => dedup(frame),
+            "nopatval" => nopatval(frame),
             _ => frame,
         };
     }
@@ -326,6 +328,100 @@ fn pronoun(routes: Vec<Vec<Unit>>) -> Vec<Vec<Unit>> {
     out
 }
 
+/// Drops exact duplicate routes inside an I:map frame (preserves order).
+fn dedup(frame: Vec<Item>) -> Vec<Item> {
+    if frame.first().map(key).as_deref() != Some("I:map") {
+        return frame;
+    }
+    let (mut head, mut rts, mut tail) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cur: Option<Vec<Item>> = None;
+    for it in frame {
+        match key(&it).as_str() {
+            "<route>" => cur = Some(Vec::new()),
+            "</route>" => {
+                if let Some(c) = cur.take() {
+                    rts.push(c);
+                }
+            }
+            _ => match cur.as_mut() {
+                Some(c) => c.push(it),
+                None if rts.is_empty() => head.push(it),
+                None => tail.push(it),
+            },
+        }
+    }
+    if let Some(c) = cur {
+        rts.push(c);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = head;
+    for r in rts {
+        let k: Vec<String> = r.iter().map(key).collect();
+        if seen.insert(k) {
+            out.push(tok("<route>"));
+            out.extend(r);
+            out.push(tok("</route>"));
+        }
+    }
+    out.extend(tail);
+    out
+}
+
+/// Drops spurious VALUE tokens (and their attached span) on routes whose
+/// only targets are `T:midi.pattern:*`.
+fn nopatval(frame: Vec<Item>) -> Vec<Item> {
+    if frame.first().map(key).as_deref() != Some("I:map") {
+        return frame;
+    }
+    let mut out = Vec::with_capacity(frame.len());
+    let mut cur: Option<Vec<Item>> = None;
+    for it in frame {
+        match key(&it).as_str() {
+            "<route>" => {
+                cur = Some(Vec::new());
+                out.push(it);
+            }
+            "</route>" => {
+                if let Some(body) = cur.take() {
+                    let tgts: Vec<String> = body
+                        .iter()
+                        .map(key)
+                        .filter(|k| k.starts_with("T:"))
+                        .collect();
+                    let only_pat = !tgts.is_empty()
+                        && tgts.iter().all(|k| k.starts_with("T:midi.pattern"));
+                    if only_pat {
+                        let mut i = 0;
+                        while i < body.len() {
+                            if key(&body[i]) == "VALUE" {
+                                i += if matches!(body.get(i + 1), Some(Item::Span { .. })) {
+                                    2
+                                } else {
+                                    1
+                                };
+                                continue;
+                            }
+                            out.push(body[i].clone());
+                            i += 1;
+                        }
+                    } else {
+                        out.extend(body);
+                    }
+                }
+                out.push(it);
+            }
+            _ => match cur.as_mut() {
+                Some(c) => c.push(it),
+                None => out.push(it),
+            },
+        }
+    }
+    if let Some(body) = cur {
+        out.extend(body);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -401,5 +497,27 @@ mod tests {
             ),
             "I:map <route> S:hand.y T:param:fx.delay.time </route> TRACK =bass"
         );
+    }
+
+    #[test]
+    fn dedup_and_nopatval_rules() {
+        assert_eq!(
+            run(
+                "I:map <route> S:hand.x T:param:filter.cutoff </route> <route> S:hand.x T:param:filter.cutoff </route>",
+                "",
+                "dedup"
+            ),
+            "I:map <route> S:hand.x T:param:filter.cutoff </route>"
+        );
+        assert_eq!(
+            run(
+                "I:map <route> S:hand.finger.index T:midi.pattern:hi-hat pattern VALUE =hat </route>",
+                "",
+                "nopatval"
+            ),
+            "I:map <route> S:hand.finger.index T:midi.pattern:hi-hat pattern </route>"
+        );
+        let mixed = "I:map <route> S:hand.finger.index T:midi.pattern:arp T:midi.prop:arp.style VALUE =up </route>";
+        assert_eq!(run(mixed, "", "nopatval"), mixed);
     }
 }

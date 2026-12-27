@@ -72,8 +72,8 @@ texts! {
     f_held_hint: "Holds while the finger plays. Drag its name up or down to change the note.", "Klingt, solange der Finger spielt. Den Namen hoch oder runter ziehen ändert die Note.";
     f_empty: "Empty", "Leer";
     f_no_channel: "Pick a channel", "Kanal wählen";
-    f_not_linked: "FL not linked", "FL nicht verbunden";
-    f_not_linked_hover: "The channels come from FL once it runs with a project open", "Die Kanäle kommen aus FL, sobald dort ein Projekt offen ist";
+    f_not_linked: "DAW not linked", "DAW nicht verbunden";
+    f_not_linked_hover: "Channels come from your DAW once linked (FL Studio, Ableton Live, or Logic Pro)", "Die Kanäle kommen aus deiner DAW, sobald sie verbunden ist (FL Studio, Ableton Live oder Logic Pro)";
     f_while_held: "While shown", "Solange gezeigt";
     f_toggle: "On / off", "An / aus";
     f_once: "Once", "Einmal";
@@ -117,8 +117,20 @@ texts! {
     f_pose_open: "open hand", "offene Hand";
     f_pose_alone: "{} alone", "nur {}";
     signals: "Signals 1–32 (Link to controller)", "Signale 1–32 (Link to controller)";
+    host_label: "DAW", "DAW";
+    host_auto: "Auto", "Auto";
+    host_note: "Auto detects FL Studio, Ableton Live, or Logic Pro. Changing this switches the bridge right away.", "Auto erkennt FL Studio, Ableton Live oder Logic Pro. Ein Wechsel schaltet die Bridge sofort um.";
+    ableton_waiting: "Waiting for Ableton Live", "Warte auf Ableton Live";
+    ableton_no_answer: "Ableton Live does not answer. In Settings > Link, Tempo & MIDI pick Control Surface \"synthexis_bridge\" with Input and Output \"synthexis\".",
+        "Ableton Live antwortet nicht. Unter Einstellungen > Link, Tempo & MIDI die Bedienoberfläche \"synthexis_bridge\" mit Eingang und Ausgang \"synthexis\" wählen.";
+    follow_daw: "Follow DAW focus", "DAW-Fokus folgen";
+    logic_picker_note: "Pick a plugin or name it in a sentence", "Plugin wählen oder im Satz nennen";
+    learn_btn: "Learn", "Lernen";
+    learning_btn: "CC{}…", "CC{}…";
+    learn_hover: "In Logic: press Cmd+L, click the knob, then click Learn (Ch {} CC {})",
+        "In Logic: Cmd+L drücken, Regler anklicken, dann Lernen klicken (Ch {} CC {})";
     n_shape_midi: "a hand shape plays MIDI (pattern, chord, note)", "eine Handform spielt MIDI (Pattern, Akkord, Note)";
-    n_no_channel: "pick its FL channel under Hands", "FL-Kanal unter Hände wählen";
+    n_no_channel: "pick a MIDI channel under Hands", "MIDI-Kanal unter Hände wählen";
     midi_kept: "kept: see Hands", "behalten: siehe Hände";
     key_set: "MIDI key: {}", "MIDI-Tonart: {}";
     advanced: "Advanced", "Erweitert";
@@ -326,7 +338,7 @@ texts! {
     p_depth: "Depth from the shot", "Tiefe aus dem Schuss";
     p_glide: "Glide back", "Zurückgleiten";
     p_ms: "{} ms", "{} ms";
-    p_link: "Link Signal {} in FL", "Signal {} in FL verknüpfen";
+    p_link: "Link Signal {} in your DAW", "Signal {} in deiner DAW verknüpfen";
     p_part_gone: "Part gone", "Part fehlt";
     p_note: "Note", "Note";
     // end agent pong_ui
@@ -579,6 +591,7 @@ mod tests {
         "face_overlay", "fo_eyes", "fo_values", "fo_note", "unmap_arm", "settings_title", "language", "set_typing", "completion", "diagnostics",
         // the profiles
         "profile_now", "profile_go", "profile_go_empty", "profile_switched", "profile_fresh",
+        "host_label", "host_auto", "ableton_waiting", "follow_daw", "logic_picker_note", "learn_btn", "learning_btn",
     ];
 
     /// The first letter is a capital, unless a value leads ("{} geladen":

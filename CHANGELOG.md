@@ -1,6 +1,36 @@
 # Changelog
 
-synthexis for FL Studio on macOS (Apple Silicon), VST3 and CLAP. Downloads on the [releases page](https://github.com/smashburger-dev/synthexis/releases).
+synthexis for FL Studio, Ableton Live 12 and Logic Pro on macOS (Apple Silicon): VST3, CLAP and Audio Unit. Downloads on the [releases page](https://github.com/smashburger-dev/synthexis/releases).
+
+## 0.2.0 (2026-12-27)
+
+Support for FL Studio, Ableton Live 12 and Logic Pro, read-only `mmap` and Accelerate runtime, full 1280x720 camera preview, and parser v13.
+
+Added:
+- **Logic Pro bridge** (`logic.rs`, `plugin/logic/synthexis.device/config.lua`): loads all 87 Logic Pro stock plug-ins (1,744 controls from `logic_stock.tsv`) and third-party plugins from `known.tsv` into grouped picker columns (Logic Instruments, Logic Effects, Audio Units). Opens `"synthexis control"` (76 safe CCs per channel, 1,216 slots persisted in `logic_cc.json`) and `"synthexis notes"`, with a 3.5 s Learn/wiggle button on every parameter route and Pong parameter wall.
+- **Logic camera relay** (`cam_relay.rs`, `xtask/src/app_bundle.rs`): because Logic's `AUHostingServiceXPC` declares no `NSCameraUsageDescription`, `synthexis.app --camera-relay` runs headlessly with camera access and streams signals, hand/face overlays and 1280x720 previews over a local Unix socket.
+- **Ableton Live 12 Remote Script** (`plugin/live/synthexis_bridge/`): Python 3.11 Control Surface speaking protocol 5 (`"host": "ableton"`). Walks Master, tracks, return tracks and nested rack chains, reports `"ableton:<class_name>"` so all 71 stock device labels apply, uses `original_name` for stock parameters, tracks device focus, writes values with `begin_gesture()`/`end_gesture()` and skips `synthexis`.
+- **Native MIDI output & shared note port**: in Ableton and Logic modes, MIDI parts send notes both over the `"synthexis notes"` CoreMIDI port and directly out of the plugin's `process()` audio callback via a lock-free queue.
+- **DAW auto-detection and Settings override** (`host.rs`, `settings.rs`): detects FL Studio, Ableton Live or Logic Pro from the hosting bundle/process, with an `Auto | FL | Live | Logic` switch in Settings.
+- **Release packager** (`plugin/release/pack.sh`) and updated installers (`plugin/install.sh`, `plugin/release/install.command`) placing `synthexis.app`, the Ableton Remote Script and the Logic MIDI Device Script alongside VST3, CLAP, AU, models and the FL bridge.
+
+Changed:
+- **Parser runtime (`SXQ8v2` `mmap` + `cblas_sgemm`/`cblas_sgemv`)** (`plugin/parser/src/nn.rs`, `decoder.rs`, `lib.rs`): 64-byte-aligned read-only memory-mapped binary cache keeps Q8_0 encoder weights, Q8_0 token embeddings and F32 decoder 2D weights file-backed with zero heap copies. On macOS, linear layers call Apple Accelerate's `cblas_sgemm` (encoder) and `cblas_sgemv` (decoder) with NEON Q8_0 dequantization, a static 65,536-entry f16 LUT, zero-copy `gelu_gate`, and zero-alloc `Decoder::step`. Heterogeneous ensembles sharing the same tokenizer and width now load together.
+- **ParamSense `mmap`, compact label table and stock lookup** (`sense.rs`): `weights.f16.bin` is memory-mapped read-only instead of copied twice into heap memory, feature extraction reuses scratch buffers, `known.tsv` uses a sorted arena with interned class ids, and `"ableton:"`/`"logic:"` keys resolve before stripping the prefix for unlabelled parameters.
+- **Parser v13** (`tools/mapping/augment_v13.py`, `train_parser.py`, `rules.py`, `rules.rs`): 3-seed Q8_0 ensemble (`p-v13-s0,s1,s2`, two `mmbert-small-de-en-32k`, one `mmbert-small-dapt1`) trained 16,000 steps with multi-split checkpoint selection (`dev,dev_s5,dev_s6,dev_s7,dev_s8`), masked label smoothing (0.05), symmetric R-Drop (0.5), 1x balanced v12 augmentation and 5,860 new leak-checked EN/DE rows (`ratio < 0.60`, zero shared 6-grams) covering oscillator-letter disambiguation (`Osc A/B/C`) with 3-4-target alternating fan-outs, paired XY routes, drum rolls and `mode:step`/arp jumps. Adds dev-gated decode rules `dedup` and `nopatval`. `assistant.rs` defaults to `p-v13-s0..s2` with fallback to v12 and v11.
+- **Full 1280x720 camera preview and leaner UI** (`camera.rs`, `cam_relay.rs`, `editor.rs`, `midi.rs`, `backdrop.rs`): keeps native 1280x720 preview resolution (also over the Logic Pro camera relay) using pre-allocated chunked RGBA swizzling, `ColorImage::from_rgba_premultiplied`, cached camera status (500 ms), skeleton-gated `binds_on()`, `Player::key()`, and 20 Hz idle backdrop repaints.
+- **Installers and docs**: installers check running processes for FL Studio, Logic Pro and Ableton Live before replacing bundles and download parser v13 (about 320 MB). `README.md` trimmed for readability and updated for all three DAWs.
+
+Measured on M1 Pro (16 GB, release, v0.2.0 with parser v13 vs 0.1.5/v11):
+- App warm load (`LOADPROBE all_ms`): `218 ms` -> `46-47 ms` (4.6x faster).
+- Parser load (`LOADPROBE parser_ms`): `220 ms` -> `44-46 ms` (4.8x faster).
+- Parser footprint (`MEMPROBE` cycle 1 `with_parser_mb`): `370.5 MB` -> `50.7 MB` (7.3x lower).
+- Labels footprint (`with_labels_mb`): `438.2 MB` -> `56.7 MB` (7.7x lower; ParamSense delta `+6.0 MB`).
+- Parser inference (200 dev sentences, `threads=2`): median `81.5 ms` -> `33.6 ms`, p95 `152.1 ms` -> `71.0 ms`, max `87.6 ms`.
+- Parser 9-dev-set mean `route_edit`: `0.7761` (v11 Q8_0) -> `0.7792` (v12-3) -> `0.7818` (v13-3).
+- Parser eval exact match (`gold-routes.v12.json`, old gold): `66/102` (64.7 %) -> `75/102` (v12-3) -> `76/102` (74.5 %, v13-3).
+- Parser eval exact match (`gold-routes.json`, Gold 17/18 updated): `71/102` (v11) -> `78/102` (v12-3) -> `79/102` (77.5 %, v13-3).
+- Parser calibration exact match (1x aug de-overfitted): `34/51` (v11) -> `49/51` (v12-3, 2x aug) -> `45/51` (88.2 %, v13-3).
 
 ## 0.1.5 (2026-12-25)
 

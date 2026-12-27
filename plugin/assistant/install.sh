@@ -9,7 +9,7 @@
 # data/ is this checkout's own, else the main checkout's (found through git's
 # common dir), so a worktree without data/ links to the same live exports.
 # Fresh clone: completion is copied from plugin/assistant/completion; the
-# parser (446 MB) is downloaded from the GitHub release pinned in
+# parser (about 320 MB) is downloaded from the GitHub release pinned in
 # parser.release, checked against its sha256 and swapped in atomically.
 # Re-running is cheap: an installed parser with the pinned sha is kept.
 # Dev links that still point to an existing dir are never replaced by

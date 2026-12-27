@@ -120,6 +120,9 @@ impl Engine {
     /// What has to run: everything while a plugin window is open, else
     /// what the enabled routes of the live instances read.
     pub fn demand(&self) -> Demand {
+        if let Some(d) = crate::cam_relay::server_demand() {
+            return d;
+        }
         if crate::editor::OPEN_EDITORS.load(std::sync::atomic::Ordering::Acquire) > 0 {
             return Demand { camera: true, perception: true };
         }

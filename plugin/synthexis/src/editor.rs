@@ -228,7 +228,7 @@ impl Cam {
             return false;
         }
         let started = Instant::now();
-        let img = ColorImage::from_rgba_unmultiplied(size, &frame.rgba);
+        let img = ColorImage::from_rgba_premultiplied(size, &frame.rgba);
         self.copy_ms += started.elapsed().as_secs_f64() * 1000.0;
         self.copies += 1;
         if self.copies >= COPY_LOG_EVERY {
@@ -574,11 +574,18 @@ fn settings_body(ui: &mut egui::Ui, store: &settings::Store, t: &Text, inp: &Set
     let mut s = store.get();
     let before = s;
     // the label column: the widest label and a gap
-    let label_w = [t.language, t.set_typing, t.set_calibration].iter().map(|l| glass::galley(ui, l, Tok::BODY).size().x).fold(0.0_f32, f32::max) + 2.0 * Tok::GAP;
+    let label_w = [t.language, t.host_label, t.set_typing, t.set_calibration].iter().map(|l| glass::galley(ui, l, Tok::BODY).size().x).fold(0.0_f32, f32::max) + 2.0 * Tok::GAP;
     set_row(ui, label_w, t.language, |ui| {
         glass::segmented(ui, &mut s.lang, &[(Lang::En, "English"), (Lang::De, "Deutsch")]);
     });
     set_hint(ui, label_w, t.language_note);
+    ui.add_space(SETTINGS_BLOCK_GAP);
+    let host_before = s.host;
+    set_row(ui, label_w, t.host_label, |ui| {
+        use crate::host::HostPref;
+        glass::segmented(ui, &mut s.host, &[(HostPref::Auto, t.host_auto), (HostPref::Fl, "FL"), (HostPref::Ableton, "Live"), (HostPref::Logic, "Logic")])
+            .on_hover_text(t.host_note);
+    });
     ui.add_space(SETTINGS_BLOCK_GAP);
     set_row(ui, label_w, t.set_typing, |ui| {
         glass::toggle(ui, &mut s.completion, t.completion, Tok::ACCENT_HI);
@@ -611,6 +618,9 @@ fn settings_body(ui: &mut egui::Ui, store: &settings::Store, t: &Text, inp: &Set
     set_hint(ui, 0.0, t.scope_note);
     if s != before {
         store.update(|x| *x = s);
+        if s.host != host_before {
+            crate::fl::bridge().reconfigure();
+        }
     }
     set_sep(ui);
     ui.label(RichText::new(t.set_project).size(Tok::BODY).color(white(Tok::LABEL)));
@@ -869,6 +879,9 @@ struct UiState {
     /// The shot whose chat routes go in a few frames in, after
     /// initialize() bumped the state (a bump drops pending lines).
     shot_chat: Option<String>,
+    /// Cached `(at, lang_key, text, problem)` for `camera_status` so we
+    /// avoid sorting 300 frame intervals 60 times a second.
+    cam_status_cache: Option<(Instant, Lang, String, bool)>,
     /// A fixed face for the tracking boxes (shot o).
     shot_face: Option<(crate::engine::geom::FaceGeom, crate::head_ui::Pose)>,
 }
@@ -1313,6 +1326,7 @@ pub fn make_editor(params: Arc<SynthexisParams>, shared: Arc<EngineShared>, writ
                 shot_wall: None,
                 shot_chat: None,
                 shot_face: None,
+                cam_status_cache: None,
                 shot_scroll: std::env::var("SYNTHEXIS_UI_SCROLL").ok().and_then(|s| if s == "end" { Some(-1.0) } else { s.parse().ok() }),
             }
         },
@@ -1379,9 +1393,12 @@ fn window(ctx: &egui::Context, setter: &ParamSetter, s: &mut UiState) {
         let blur = s.cam.tex.is_some().then(|| s.cam.blur_id(ctx));
         let frost_cam = if s.settings_open { Rect::NOTHING } else { cam };
         glass::set_frost(ctx, glass::FrostSrc { win, cam: frost_cam, img: cr.img, uv: cr.uv, blur });
-        let lit = s.writer.binds_on();
         if !s.settings_open {
-            skeletons(&painter.with_clip_rect(cam), cr.img, cr.uv, &lit);
+            let hands = *crate::engine::SKELETON.lock();
+            if hands.iter().any(Option::is_some) {
+                let lit = s.writer.binds_on();
+                skeletons(&painter.with_clip_rect(cam), cr.img, cr.uv, &lit);
+            }
             // the face's tracking boxes, under the top bar
             if let Some((g, pose)) = s.shot_face.or_else(crate::head_ui::live_boxes) {
                 crate::head_ui::crt_boxes(&painter.with_clip_rect(cam), cr.img, cr.uv, &g, &pose, t, cfg.face);
@@ -1390,7 +1407,18 @@ fn window(ctx: &egui::Context, setter: &ParamSetter, s: &mut UiState) {
         if pong.on && !s.settings_open && s.pong.canvas(ui, &painter.with_clip_rect(cam), cam, cr.img, &pong, true) {
             s.grow(&[Section::Pong]);
         }
-        let (cam_text, problem) = camera_status(t, &s.shared);
+        let refresh_status = s.cam.tex.is_none()
+            || s.settings_open
+            || s.advanced
+            || s.cam_status_cache.as_ref().is_none_or(|(at, lang, _, _)| *lang != cfg.lang || at.elapsed() >= Duration::from_millis(500));
+        if refresh_status {
+            let (text, prob) = camera_status(t, &s.shared);
+            s.cam_status_cache = Some((Instant::now(), cfg.lang, text, prob));
+        }
+        let (cam_text, problem) = s
+            .cam_status_cache
+            .as_ref()
+            .map_or_else(|| (String::new(), false), |(_, _, text, prob)| (text.clone(), *prob));
         // hidden under an open popup, whose glass would show it as a ghost
         if (problem || s.cam.tex.is_none()) && !ctx.memory(|m| m.any_popup_open()) {
             painter.text(cam.center(), egui::Align2::CENTER_CENTER, &cam_text, glass::font(Tok::BODY), if problem { ui.visuals().warn_fg_color } else { white(Tok::LABEL) });
@@ -1407,7 +1435,7 @@ fn window(ctx: &egui::Context, setter: &ParamSetter, s: &mut UiState) {
             let info = BarInfo {
                 live: s.params.live.value(),
                 profiles: s.profiles,
-                key: crate::midi::key_name(player.store().key),
+                key: crate::midi::key_name(player.key()),
                 playing: pos.playing,
                 tempo: pos.tempo,
                 bar: (beats / 4.0).floor() as i64 + 1,

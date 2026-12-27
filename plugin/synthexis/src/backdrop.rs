@@ -593,7 +593,7 @@ impl Backdrop {
             let rect = Rect::from_min_size(window.min, vec2(cols as f32 * CELL, rows as f32 * CELL));
             painter.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 

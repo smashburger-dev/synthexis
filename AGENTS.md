@@ -2,7 +2,7 @@
 
 ## Contract
 
-- Hackathon entry, Indie track, theme "Build for Your World". Submission due 2026-11-04 21:00 ET (2026-11-05 03:00 CET). The repository becomes public before submission.
+- Hackathon entry, Indie track, theme "Build for Your World". The repository becomes public before submission.
 - Everything here must be new work created from 2026-10-26 on. Do not copy code from other Lifemaxxing projects; reimplement and say so in the commit.
 - Product target: Apple Silicon macOS, FL Studio 2026 first (VST3 and AU), real time on an M1 with 16 GB RAM.
 - Use only code, data and assets we have rights to. Never commit recordings, datasets, faces, credentials or the gated participant guide (`private/`, `data/` are ignored).
@@ -25,7 +25,7 @@
 
 ## Design
 
-- Before any UI work load the skills `design-glass`, `design-rust` and `build-rust`. The plugin UI uses Noa's glass language and the lessons from chiasma (`/Users/no8/Desktop/life/Lifemaxxing/chiasma/docs/STYLE.md`) as its foundation: camera canvas edge to edge, glass panels and floating bar over it, ring knobs for continuous values, colour only on values.
+- Before any UI work load the skills `design`, `design-rust` and `build-rust`. The plugin UI uses Noa's glass language and the lessons from chiasma (`/Users/no8/Desktop/life/Lifemaxxing/chiasma/docs/STYLE.md`) as its foundation: camera canvas edge to edge, glass panels and floating bar over it, ring knobs for continuous values, colour only on values.
 - Reimplement in this repo; do not copy chiasma code.
 
 ## Secrets

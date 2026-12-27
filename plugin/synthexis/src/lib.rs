@@ -10,6 +10,7 @@ mod assign;
 mod assistant;
 mod backdrop;
 mod calib;
+mod cam_relay;
 mod cond;
 mod edges;
 mod editor;
@@ -18,8 +19,10 @@ mod fingers;
 mod fl;
 mod glass;
 mod head_ui;
+mod host;
 mod i18n;
 mod log;
+mod logic;
 mod midi;
 mod param_find;
 mod params;
@@ -46,6 +49,11 @@ use writer::Writer;
 /// Offline perception bench over a recording (engine/bench.rs).
 pub fn perception_bench(path: &str) -> i32 {
     engine::bench::run(path)
+}
+
+/// Headless camera relay daemon invoked by `synthexis.app --camera-relay`.
+pub fn camera_relay_main() -> i32 {
+    cam_relay::run_relay_server()
 }
 
 /// Load-time probe (probes/plugin-settings): loads parser, completion data
@@ -256,6 +264,14 @@ impl Plugin for Synthexis {
         self.writer.pong.resume();
         let t = context.transport();
         self.writer.player.transport.store(t.playing, t.tempo, t.pos_beats(), midi::now_ns());
+        midi::drain_host_notes(|channel, note, velocity| {
+            let ev = if velocity > 0 {
+                NoteEvent::NoteOn { timing: 0, voice_id: None, channel, note, velocity: velocity as f32 / 127.0 }
+            } else {
+                NoteEvent::NoteOff { timing: 0, voice_id: None, channel, note, velocity: 0.0 }
+            };
+            context.send_event(ev);
+        });
         buffer.iter_samples().for_each(|mut s| {
             s.iter_mut().for_each(|v| *v = 0.0);
         });

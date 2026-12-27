@@ -447,3 +447,41 @@ Noa's ruling: a hand movement without a side word takes the side of the hand nam
 Paired on calibration after the fix: four v11 seeds against four v10 seeds 25 won, 17 lost (p 0.28, +3.9 points, bootstrap [-5.7, +13.0]); v11 four-seed against v10 four-seed, both conv, pronoun, 6 / 3 (p 0.51, +5.9 points). Eval numbers are unchanged.
 
 Group 34 stays at 0 for every ensemble for two reasons: v11 does not carry the side over to "my hand" (it does for "my fingers"), and it reads "opening and closing my right fist" as fist, so the fold gives openness with INV where the gold has none. Whether "opening and closing the fist" means the value rises as the hand opens is a label question; the gold says yes.
+
+## Parser v12: targeted augmentation, masked label smoothing, R-Drop, decode rules (2026-12-27)
+
+Dataset `ds-v12c`: starts from `ds-v11c` (all 9 dev splits untouched) plus 8,444 leak-checked EN/DE rows added 2x (`tools/mapping/augment_v12.py`, 0 OOV, 1,156 dropped at `SequenceMatcher < 0.60` and zero shared 6-grams against `expanded.jsonl`, total `train_cat` 179,121). Covers contrastive open/close fist (3,826 rows 2x), anaphoric side carry-over (4,158), 3-target fan-out / elliptical `arp.style` / clean `midi.pattern` / lone macros (3,108), all-finger chord/pattern sets and presets (3,042), and roll direction / freeze toggles (2,754).
+
+Recipe (`tools/mapping/train_parser.py`, Modal app `synthexis-parser-v12`): 16,000 steps, warmup 800, `enc-lr 5e-5`, bf16, `masked_ce` label smoothing `0.05` (ignores `-1e9` masked pointer positions), symmetric Jeffreys R-Drop `0.5` with `has_bio` guard. Seeds 0 and 1 use `mmbert-small-de-en-32k` (77.3 and 76.9 min on L4); seeds 2 and 3 use `mmbert-small-dapt1` (58.8 and 58.7 min). Total Modal training time ~4.5 GPU hours (~$3.60-$4.50 on L4).
+
+New decode rules (`tools/mapping/rules.py`, `plugin/parser/src/rules.rs`): `dedup` (dev +1/-0) and `nopatval` (dev +1/-0, real-eval +3). `side_carry` was rejected on dev (+4/-148).
+
+| run | calibration | eval | 9-dev mean `route_edit` |
+|---|---|---|---|
+| v11 4-seed Q8_0, `conv,pronoun` | 34/51 (66.7%) | 66/102 (64.7%) | 0.7761 |
+| v12 4-seed Q8_0, `conv,pronoun` | 49/51 (96.1%) | 72/102 (70.6%) | — |
+| v12 4-seed Q8_0, `conv,pronoun,dedup,nopatval` | 49/51 (96.1%) | 75/102 (73.5%) | 0.7804 |
+| v12 3-seed (`s012`) Q8_0, `conv,pronoun,dedup,nopatval` | 49/51 (96.1%) | 75/102 (73.5%) | — |
+
+Per-split `route_edit` of v12 4-seed Q8_0 (`conv,pronoun,dedup,nopatval`): `dev 0.8894`, `challenge 0.8504`, `dev_s2 0.8449`, `dev_s3 0.7380`, `dev_s4 0.8250`, `dev_s5 0.7756`, `dev_s6 0.6746`, `dev_s7 0.7283`, `dev_s8 0.6977`.
+
+## Gold fix: arpeggiator range/rate/style (2026-12-27, Noa's rulings)
+
+Backup saved to `data/mapping/eval/gold-routes.v12.json`.
+- `12` (pinch + X/Y -> macro 1 & 2): unchanged (paired routes `G:hand.pinch S:hand.y -> T:param` and `G:hand.pinch S:hand.x -> T:param`).
+- `17` (arp range/rate): allows both plugin parameter (`T:param`) and Synthexis' own MIDI arpeggiator (`T:midi.prop:arp.octaves`, `arp.rate`, `arp.style`).
+- `18` (arp pattern): allows `T:param` (`mode:step`) and `T:midi.prop:arp.style` (dropping the unreachable `mode:step` on `midi.prop` in `score.py::canon`).
+
+## Parser v13: multi-split checkpoint selection, balanced 1x aug, oscillator/XY/drum-roll/step (2026-12-27)
+
+Dataset `ds-v13c` (`tools/mapping/augment_v13.py`, 175,419 `train_cat` rows, 0 OOV, 2,614 dropped at `< 0.60` and zero shared 6-grams against `expanded.jsonl`, all 9 dev splits untouched): v12's 5 categories reduced from 2x to 1x (7,326 rows) plus 5,860 new EN/DE rows (`v13_oscfan` 1,864, `v13_drumroll` 1,784, `v13_steparp` 1,220, `v13_xypair` 992).
+
+Multi-split checkpoint selection (`--select-splits dev,dev_s5,dev_s6,dev_s7,dev_s8`) in `train_parser.py`. Single-seed 9-dev-set means: `p-v13-s0` (`de-en-32k`, step 14000 ema, 79.5 min) **0.7597**, `p-v13-s1` (`de-en-32k`, step 12000 ema, 78.0 min) **0.7617**, `p-v13-s2` (`dapt1`, step 10000 ema, 64.0 min) **0.7601**. Modal total ~3.7 GPU hours (~$2.95 on L4).
+
+| run | 9-dev mean | cal (`v12` / new) | eval (`gold-routes.v12.json`) | eval (`gold-routes.json`) |
+|---|---|---|---|---|
+| `v11-4` Q8_0 `conv,pronoun` | 0.7761 | 34/51 | 66/102 (64.7%) | 71/102 (69.6%) |
+| `v12-3` Q8_0 `conv,pronoun,dedup,nopatval` | 0.7792 | 49/51 | 75/102 (73.5%) | 78/102 (76.5%) |
+| `v13-3` Q8_0 `conv,pronoun,dedup,nopatval` | **0.7818** | 45/51 | **76/102 (74.5%)** | **79/102 (77.5%)** |
+
+Per-split `route_edit` of `v13-3` Q8_0: `dev 0.8894`, `challenge 0.8577`, `dev_s2 0.8493`, `dev_s3 0.7524`, `dev_s4 0.8505`, `dev_s5 0.7659`, `dev_s6 0.6703`, `dev_s7 0.7283`, `dev_s8 0.6727`. Fixed eval groups: `src 36` (`0/4 -> 4/4`), `src 10` (`0/4 -> 4/4`), `src 11` (`0/3 -> 3/3`), `src 17` (`4/4`).

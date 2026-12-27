@@ -389,7 +389,7 @@ pub fn new_part(
 ) -> u64 {
     let picked = plugin.and_then(|k| match k.at {
         fl::At::Gen { ch } => Some(Channel { index: ch, name: k.plugin.clone() }),
-        fl::At::Fx { .. } => None,
+        fl::At::Fx { .. } | fl::At::Logic { .. } => None,
     });
     let (name, mut play, copied) = part_for(tg, r, store, finger);
     // a copy keeps its notes on its own channel

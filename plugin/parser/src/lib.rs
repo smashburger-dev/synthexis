@@ -30,6 +30,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, bail, Result};
 use candle_core::DType;
+use rayon::prelude::*;
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 
@@ -68,7 +69,6 @@ struct RunConfig {
     d: usize,
     heads: usize,
     dec_layers: usize,
-    hf: String,
     #[serde(default)]
     hf_layers: usize,
 }
@@ -96,9 +96,10 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             f32_weights: false,
-            threads: 1,
+            threads: cpus.min(2),
             q8: None,
             rules: None,
         }
@@ -175,8 +176,8 @@ impl Parser {
                 bail!("{name}: width {} is not the backbone's", meta.config.d);
             }
             if let Some(f) = &first {
-                if f.frame_vocab != meta.frame_vocab || f.config.hf != meta.config.hf {
-                    bail!("{name}: frame vocab or backbone differs from {}", runs[0]);
+                if f.frame_vocab != meta.frame_vocab {
+                    bail!("{name}: frame vocab differs from {}", runs[0]);
                 }
                 if f.rules != meta.rules || f.q8 != meta.q8 {
                     bail!("{name}: decode rules or Q8_0 differ from {}", runs[0]);
@@ -187,7 +188,7 @@ impl Parser {
                 dtype,
                 opt.q8.unwrap_or(meta.q8),
             )?;
-            let enc = Encoder::load(&bb, &mut w, "hf.", meta.config.hf_layers)?;
+            let enc = Encoder::load(&bb, &mut w, "hf.", meta.config.hf_layers, meta.max_src)?;
             // the decoder runs up to 48 steps per sentence: keep its 5M
             // weights in f32 instead of widening them every step
             w.set_dtype(DType::F32);
@@ -231,10 +232,18 @@ impl Parser {
         let n = ids.len();
         let fv = self.vocab.len();
         let t0 = Instant::now();
-        let mut states = Vec::with_capacity(self.runs.len());
-        for r in &self.runs {
-            states.push(r.dec.start(&r.enc.forward(ids)?)?);
-        }
+        let mut states: Vec<decoder::State> = if self.runs.len() > 1 {
+            self.runs
+                .par_iter()
+                .map(|r| r.dec.start(&r.enc.forward(ids)?))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let mut v = Vec::with_capacity(self.runs.len());
+            for r in &self.runs {
+                v.push(r.dec.start(&r.enc.forward(ids)?)?);
+            }
+            v
+        };
         let spans = self.bio(&states, offs)?;
         let t1 = Instant::now();
         let mut seq: Vec<u32> = Vec::new();
@@ -243,8 +252,21 @@ impl Parser {
         for t in 0..self.max_steps {
             let mask = self.grammar.allowed(&seq, n);
             let mut acc = vec![0.0f32; fv + n];
-            for (r, st) in self.runs.iter().zip(states.iter_mut()) {
-                let lg = r.dec.step(st, prev, t)?;
+            let lgs: Vec<Vec<f32>> = if self.runs.len() > 1 {
+                self.runs
+                    .par_iter()
+                    .zip(states.par_iter_mut())
+                    .map(|(r, st)| r.dec.step(st, prev, t))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let mut v = Vec::with_capacity(self.runs.len());
+                for (r, st) in self.runs.iter().zip(states.iter_mut()) {
+                    v.push(r.dec.step(st, prev, t)?);
+                }
+                v
+            };
+            // Sum in deterministic run-index order for exact float parity.
+            for lg in &lgs {
                 let lp = masked_log_softmax(&lg[..fv + n], &mask);
                 acc.iter_mut().zip(&lp).for_each(|(a, l)| *a += l);
             }
@@ -276,8 +298,21 @@ impl Parser {
     /// of the same tag extends it; O, BOS and pieces without text close it.
     fn bio(&self, states: &[decoder::State], offs: &[(usize, usize)]) -> Result<Vec<Tagged>> {
         let mut acc: Vec<Vec<f32>> = Vec::new();
-        for (r, st) in self.runs.iter().zip(states) {
-            for (i, row) in r.dec.bio(st)?.iter().enumerate() {
+        let bios: Vec<Vec<Vec<f32>>> = if self.runs.len() > 1 {
+            self.runs
+                .par_iter()
+                .zip(states.par_iter())
+                .map(|(r, st)| r.dec.bio(st))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let mut v = Vec::with_capacity(self.runs.len());
+            for (r, st) in self.runs.iter().zip(states) {
+                v.push(r.dec.bio(st)?);
+            }
+            v
+        };
+        for rows in &bios {
+            for (i, row) in rows.iter().enumerate() {
                 let all = vec![true; row.len()];
                 let lp = masked_log_softmax(row, &all);
                 match acc.get_mut(i) {

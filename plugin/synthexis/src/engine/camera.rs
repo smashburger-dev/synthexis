@@ -186,20 +186,21 @@ pub struct Preview {
     pub rgba: Vec<u8>,
 }
 
-/// BGRA rows of `stride` bytes -> a mirrored RGBA preview at the source
-/// size (the only per-frame allocation). Rows missing from `src` stay
-/// black, so a short buffer never reads out of bounds.
+/// BGRA rows of `stride` bytes -> a mirrored RGBA preview at full source
+/// resolution (1280x720 stays 1280x720). Rows missing from `src` stay black,
+/// so a short buffer never reads out of bounds.
 fn mirror_to_rgba(src: &[u8], stride: usize, w: usize, h: usize) -> Preview {
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let row = y.checked_mul(stride).and_then(|a| src.get(a..a + w * 4));
-        match row {
-            Some(row) => {
-                for &[b, g, r, _] in row.as_chunks::<4>().0.iter().rev() {
-                    rgba.extend_from_slice(&[r, g, b, 255]);
-                }
+    let mut rgba = vec![0u8; w * h * 4];
+    for (y, dst_row) in rgba.chunks_exact_mut(w * 4).enumerate() {
+        let dst_px = dst_row.as_chunks_mut::<4>().0;
+        if let Some(src_row) = y.checked_mul(stride).and_then(|a| src.get(a..a + w * 4)) {
+            for (d, &[b, g, r, _]) in dst_px.iter_mut().zip(src_row.as_chunks::<4>().0.iter().rev()) {
+                *d = [r, g, b, 255];
             }
-            None => rgba.extend(std::iter::repeat_n([0, 0, 0, 255], w).flatten()),
+        } else {
+            for d in dst_px {
+                *d = [0, 0, 0, 255];
+            }
         }
     }
     Preview { w, h, rgba }
@@ -272,8 +273,8 @@ fn handle_frame(shared: Arc<EngineShared>, sample_buffer: &CMSampleBuffer) {
                             .clamp(0.0, 1.0);
                 }
                 PREV = Some(Box::new(small));
-                // the preview only for an open window
-                if crate::editor::OPEN_EDITORS.load(Ordering::Acquire) > 0 {
+                // the preview only for an open window or relay client
+                if crate::editor::OPEN_EDITORS.load(Ordering::Acquire) > 0 || crate::cam_relay::wants_preview() {
                     *shared.preview.lock() = Some(Arc::new(preview_rgba(base, stride, w, h)));
                 }
             }
@@ -357,13 +358,14 @@ fn run_session(shared: Arc<EngineShared>) {
     while !crate::engine::engine().demand().camera {
         std::thread::sleep(POLL);
     }
-    // A host without a usage string gets no request. Access granted
-    // earlier still works, so only an unanswered or denied status stops.
+    // A host without a usage string gets no request (could crash TCC).
+    // Access granted earlier still works; otherwise relay through
+    // synthexis.app --camera-relay (which declares NSCameraUsageDescription).
     let declared = host_declares_camera();
     log::log(&format!("host declares camera use: {declared}"));
     if !declared && auth_status_string() != "authorized" {
-        *shared.auth_status.lock() = NO_HOST_ACCESS.into();
-        log::log("host app declares no camera use, not asking for access");
+        log::log("host app declares no camera use, switching to camera relay");
+        crate::cam_relay::run_client(shared);
         return;
     }
     // Permission gate, same as the probe.
@@ -538,5 +540,13 @@ mod tests {
         // a buffer one row short: the missing row is black, nothing panics
         let p = mirror_to_rgba(&src[..20], 20, 4, 2);
         assert_eq!(&p.rgba[16..20], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mirror_to_rgba_keeps_full_hd_width() {
+        let (w, h) = (1280usize, 4usize);
+        let src = vec![0u8; w * h * 4];
+        let p = mirror_to_rgba(&src, w * 4, w, h);
+        assert_eq!((p.w, p.h, p.rgba.len()), (w, h, w * h * 4));
     }
 }
