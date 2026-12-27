@@ -74,22 +74,35 @@ Five local models run offline on Apple Silicon:
 | hand student | 21 keypoints, 5 fingers, side | 1.57M | 0.40 ms/hand |
 | face student | mouth/eyes fallback | 1.51M | 0.34 ms |
 | ParamSense ps-v2 | classifies any parameter name | 16.1M | ~80 ms / 2,600 params |
-| parser v13 | sentence to routes | mmBERT-small x3 (Q8_0, mmap) | 33.6 ms median |
+| parser v13 | sentence to routes | 2x mmBERT-small (de-en-32k) + 1x dapt1, Q8_0 mmap | 33.6 ms median |
 
-Measured on M1 Pro (16 GB):
+The parser and ParamSense read weights straight from 64-byte-aligned read-only `mmap` files (`SXQ8v2` and `weights.f16.bin`) with zero heap copies. On Apple Silicon, encoder layers use `aarch64` NEON Q8_0 dequantization, a 65,536-entry f16 lookup table and Accelerate `cblas_sgemm`; the decoder runs zero-allocation steps with `cblas_sgemv`, while the camera preview stays at native 1280x720.
+
+### v0.2.0 gains on M1 Pro (16 GB, release)
+
+| Metric | v0.1.5 (v11) | v0.2.0 (v13) | Gain |
+|---|---:|---:|---:|
+| App warm load (`LOADPROBE`) | 218 ms | 46 to 47 ms | 4.6x faster |
+| Parser load (`LOADPROBE`) | 220 ms | 44 to 46 ms | 4.8x faster |
+| Parser dirty RAM (cycle 1) | 370.5 MB | 50.7 MB | 7.3x lower |
+| Parser + labels dirty RAM | 438.2 MB | 56.7 MB | 7.7x lower |
+| Parser inference (`threads=2`, med / p95) | 81.5 / 152.1 ms | 33.6 / 71.0 ms | 2.4x faster |
+| Real sentences exact match (old gold) | 66/102 (64.7 %) | 76/102 (74.5 %) | +9.8 pp |
+| Real sentences exact match (updated gold) | 71/102 (69.6 %) | 79/102 (77.5 %) | +7.9 pp |
+| Calibration exact match (real) | 34/51 (66.7 %) | 45/51 (88.2 %) | +21.5 pp |
+| 9-dev-set mean `route_edit` | 0.7761 | 0.7818 | +0.0057 |
+| Parser download size | 446 MB | 319 MB | -28 % |
+
+### Perception and MIDI on M1 Pro (16 GB)
 
 | Metric | Result |
 |---|---|
 | Camera to FL parameter | median 55 to 145 ms at 30 fps |
 | Perception per frame | hands ready in 2.9 ms median (4.2 ms p95) |
-| App warm load (`LOADPROBE`) | 46 to 47 ms (parser 44 to 46 ms) |
-| Parser + labels dirty RAM (cycle 1) | 56.7 MB total, 50.7 MB parser (`mmap`-backed) |
-| Parser inference (`threads=2`) | 33.6 ms median, 71.0 ms p95 |
 | Left/right accuracy (S4) | 98.7 % |
 | Five-finger exact match (S4) | 0.895 (before 20 s calibration) |
 | ParamSense unseen vendors | 76.2 % top-1 |
 | MIDI notes into FL | 16/16 recorded, 0.42 ms p95 |
-| Parser on real sentences (v13) | 77.5 % updated gold (79/102), 74.5 % old gold (76/102), 88.2 % calibration (45/51) |
 
 ```mermaid
 xychart-beta
