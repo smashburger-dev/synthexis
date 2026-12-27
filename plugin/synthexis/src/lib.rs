@@ -51,6 +51,22 @@ pub fn perception_bench(path: &str) -> i32 {
     engine::bench::run(path)
 }
 
+/// True when the installer asked `synthexis.app` to pre-check camera access.
+pub fn should_request_camera_permission() -> bool {
+    cam_relay::consume_permission_request()
+}
+
+/// Requests camera permission only and exits (used by installers).
+pub fn request_camera_permission_main() -> i32 {
+    engine::camera::request_camera_permission_only()
+}
+
+/// True when this standalone process should run the headless camera relay
+/// daemon instead of opening the plugin GUI.
+pub fn should_run_camera_relay() -> bool {
+    cam_relay::should_run_relay()
+}
+
 /// Headless camera relay daemon invoked by `synthexis.app --camera-relay`.
 pub fn camera_relay_main() -> i32 {
     cam_relay::run_relay_server()
@@ -232,7 +248,9 @@ impl Plugin for Synthexis {
         // bridge, so focus is tracked with the editor closed. The parser
         // loads when the sentence field is used (assistant.rs).
         engine::set_finger_thresholds(settings::store().get().fingers);
-        engine::perception::start();
+        if !engine::camera::needs_relay() {
+            engine::perception::start();
+        }
         self.writer.follow_channels(fl::bridge());
         saved::run(&saved::load(&self.params.routes.read()), &self.writer);
         let store = midi::Store::load(&self.params.midi.read());

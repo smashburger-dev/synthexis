@@ -33,7 +33,14 @@ class FakeParam:
 
 class FakeChain:
     def __init__(self, devices):
-        self.devices = devices
+        self.devices = list(devices)
+        self._listeners = []
+
+    def add_devices_listener(self, cb):
+        self._listeners.append(cb)
+
+    def remove_devices_listener(self, cb):
+        self._listeners.remove(cb)
 
 
 class FakeDevice:
@@ -44,6 +51,35 @@ class FakeDevice:
         self.parameters = list(params)
         self.chains = list(chains)
         self.can_have_chains = bool(chains)
+        self._listeners = []
+
+    def add_chains_listener(self, cb):
+        self._listeners.append(cb)
+
+    def remove_chains_listener(self, cb):
+        self._listeners.remove(cb)
+
+    def add_name_listener(self, cb):
+        self._listeners.append(cb)
+
+    def remove_name_listener(self, cb):
+        self._listeners.remove(cb)
+
+
+class EqualWrapper:
+    """Mimics Boost.Python returning distinct wrapper objects for one Live device."""
+
+    def __init__(self, dev_id, name, class_name, dev_type=2, params=()):
+        self.dev_id = dev_id
+        self.name = name
+        self.class_name = class_name
+        self.type = dev_type
+        self.parameters = list(params)
+        self.chains = []
+        self.can_have_chains = False
+
+    def __eq__(self, other):
+        return isinstance(other, EqualWrapper) and self.dev_id == other.dev_id
 
 
 class FakeView:
@@ -236,3 +272,107 @@ def test_oversized_frame_is_rejected_safely():
     res = json.loads(bytes(ci.sent[-1][2:-1]).decode("ascii"))
     assert res["id"] == 99
     assert res["error"] == "reply too large"
+
+
+def test_boost_python_eq_wrapper_focus():
+    d1 = EqualWrapper(42, "Auto Filter", "AutoFilter2", dev_type=2)
+    d1_copy = EqualWrapper(42, "Auto Filter", "AutoFilter2", dev_type=2)
+    assert d1 is not d1_copy and d1 == d1_copy
+    master = FakeTrack("Master", devices=[d1])
+    song = FakeSong(master, [], [])
+    song.view.selected_track = master
+    master.view.selected_device = d1_copy
+    ci = FakeCInstance(song)
+    br = SynthexisBridge(ci)
+    assert send_cmd(br, ci, {"id": 10, "cmd": "focus"}) == {"id": 10, "fx": [0, 0], "ch": None, "plugin": "Auto Filter"}
+
+
+def test_port_settings_changed_and_refresh_state_emit_hello():
+    br, ci, *_ = make_fixture()
+    ci.sent.clear()
+    br.port_settings_changed()
+    assert json.loads(bytes(ci.sent[-1][2:-1]).decode("ascii")) == {"ev": "hello", "proto": 5, "host": "ableton"}
+    ci.sent.clear()
+    br.refresh_state()
+    assert json.loads(bytes(ci.sent[-1][2:-1]).decode("ascii")) == {"ev": "hello", "proto": 5, "host": "ableton"}
+
+
+def test_receive_midi_chunk_and_fragmented_sysex():
+    br, ci, *_ = make_fixture()
+    ci.sent.clear()
+    frame = (0xF0, 0x7D) + tuple(json.dumps({"id": 11, "cmd": "ping"}, separators=(",", ":")).encode("ascii")) + (0xF7,)
+    mid = len(frame) // 2
+    br.receive_midi_chunk([frame[:mid], frame[mid:]])
+    res = json.loads(bytes(ci.sent[-1][2:-1]).decode("ascii"))
+    assert res["id"] == 11 and res["proto"] == 5 and res["host"] == "ableton"
+
+
+def test_multiple_instruments_on_same_track_stay_unique():
+    inst1 = FakeDevice("Operator", "Operator", dev_type=1, params=[FakeParam("A Coarse", "Coarse")])
+    inst2 = FakeDevice("Analog", "UltraAnalog", dev_type=1, params=[FakeParam("Cutoff", "F1 Freq")])
+    rack = FakeDevice("Instrument Rack", "InstrumentGroupDevice", dev_type=2, chains=[FakeChain([inst2])])
+    t1 = FakeTrack("Synth", devices=[inst1, rack], has_midi_input=True)
+    song = FakeSong(FakeTrack("Master"), [t1], [])
+    song.view.selected_track = t1
+    t1.view.selected_device = inst2
+    ci = FakeCInstance(song)
+    br = SynthexisBridge(ci)
+
+    inv = send_cmd(br, ci, {"id": 12, "cmd": "inv", "start": 0, "budget": 4000})["rows"]
+    assert ["gen", 1, "Operator", "", "Synth", 1, "Synth", "ableton:Operator"] in inv
+    assert ["fx", 1, 2, "Analog", "", "Synth", "ableton:UltraAnalog"] in inv
+    assert send_cmd(br, ci, {"id": 13, "cmd": "focus"}) == {"id": 13, "fx": [1, 2], "ch": None, "plugin": "Analog"}
+    assert br._find_device(1, 2) is inst2
+
+
+def test_rack_chain_listener_marks_inventory_dirty():
+    nested = FakeDevice("Delay", "Delay", dev_type=2)
+    chain = FakeChain([nested])
+    rack = FakeDevice("FX Rack", "AudioEffectGroupDevice", dev_type=2, chains=[chain])
+    t1 = FakeTrack("Audio", devices=[rack])
+    song = FakeSong(FakeTrack("Master"), [t1], [])
+    ci = FakeCInstance(song)
+    br = SynthexisBridge(ci)
+    send_cmd(br, ci, {"id": 14, "cmd": "inv", "start": 0, "budget": 4000})
+    assert not br._inv_dirty
+    for cb in list(chain._listeners):
+        cb()
+    assert br._inv_dirty
+
+
+def test_write_param_exception_cleans_up_gesture():
+    class FailingParam(FakeParam):
+        def __setattr__(self, key, value):
+            if key == "value" and getattr(self, "_fail", False):
+                raise RuntimeError("automated parameter")
+            super().__setattr__(key, value)
+
+    p = FailingParam("Gain")
+    p._fail = True
+    dev = FakeDevice("Utility", "StereoGain", dev_type=2, params=[p])
+    song = FakeSong(FakeTrack("Master", devices=[dev]), [], [])
+    ci = FakeCInstance(song)
+    br = SynthexisBridge(ci)
+    res = send_cmd(br, ci, {"id": 15, "cmd": "rec", "p": "Utility", "fx": [0, 0], "i": 0, "v": 0.5})
+    assert "automated parameter" in res["error"]
+    assert p.begins == 1 and p.ends == 1
+    assert not br._gestures
+
+
+def test_is_self_matches_vst3_suffix():
+    synth_vst3 = FakeDevice("synthexis (VST3)", "PluginDevice", dev_type=1)
+    master = FakeTrack("Master", devices=[synth_vst3])
+    song = FakeSong(master, [], [])
+    song.view.selected_track = master
+    master.view.selected_device = synth_vst3
+    ci = FakeCInstance(song)
+    br = SynthexisBridge(ci)
+    assert send_cmd(br, ci, {"id": 16, "cmd": "inv", "start": 0, "budget": 4000})["rows"] == []
+    assert send_cmd(br, ci, {"id": 17, "cmd": "focus"}) == {"id": 17, "fx": None, "ch": None, "plugin": ""}
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in list(globals().items()) if k.startswith("test_") and callable(v)]
+    for t in tests:
+        t()
+    print(f"{len(tests)}/{len(tests)} passed")

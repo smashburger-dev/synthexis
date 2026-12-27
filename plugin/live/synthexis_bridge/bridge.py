@@ -10,7 +10,7 @@ import json
 import time
 
 PROTO = 5
-PAGE_MAX = 16000
+PAGE_MAX = 4000
 MAX_FRAME = 60000
 GESTURE_IDLE_S = 0.35
 INV_CHECK_S = 0.5
@@ -47,7 +47,8 @@ def _budget(cmd):
 
 
 def _is_self(name):
-    return (name or "").strip().lower() == SELF_NAME
+    n = (name or "").strip().lower()
+    return n == SELF_NAME or n.startswith(SELF_NAME + " ") or n.startswith(SELF_NAME + "(")
 
 
 def _is_instrument(device):
@@ -93,8 +94,9 @@ class SynthexisBridge:
         self._last_inv_check = 0.0
         self._last_focus = None
         self._gestures = {}  # (track_id, slot, param_idx) -> (param, last_ts)
-        self._track_subs = []  # (obj, add_name, remove_name, cb)
+        self._track_subs = []  # (obj, rem_name, cb)
         self._song_subs = []
+        self._rx_buf = bytearray()
         self._install_song_listeners()
         self._rebuild_track_listeners()
         self._last_focus = self._focus()
@@ -130,11 +132,29 @@ class SynthexisBridge:
 
     def refresh_state(self):
         self._inv_dirty = True
+        self._send({"ev": "hello", "proto": PROTO, "host": "ableton"})
+
+    def port_settings_changed(self):
+        self._inv_dirty = True
+        self._rebuild_track_listeners()
+        self._send({"ev": "hello", "proto": PROTO, "host": "ableton"})
 
     def build_midi_map(self, midi_map_handle):
         return None
 
     def can_lock_to_devices(self):
+        return False
+
+    def lock_to_device(self, device):
+        return None
+
+    def unlock_from_device(self, device):
+        return None
+
+    def toggle_lock(self):
+        return None
+
+    def supports_pad_translation(self):
         return False
 
     def suggest_input_port(self):
@@ -145,6 +165,9 @@ class SynthexisBridge:
 
     def suggest_map_mode(self, cc_no, channel):
         return 0
+
+    def suggest_needs_takeover(self):
+        return False
 
     def connect_script_instances(self, instantiated_scripts):
         return None
@@ -209,10 +232,21 @@ class SynthexisBridge:
             self._on_focus_event,
         )
 
+    def _add_device_listeners(self, container):
+        for dev in list(getattr(container, "devices", ()) or ()):
+            if getattr(dev, "can_have_chains", False):
+                self._add_listener(self._track_subs, dev, "add_chains_listener", "remove_chains_listener", self._on_devices_changed)
+                self._add_listener(self._track_subs, dev, "add_name_listener", "remove_name_listener", self._on_devices_changed)
+                for chain in list(getattr(dev, "chains", ()) or ()):
+                    self._add_listener(self._track_subs, chain, "add_devices_listener", "remove_devices_listener", self._on_devices_changed)
+                    self._add_device_listeners(chain)
+
     def _rebuild_track_listeners(self):
         self._remove_listeners(self._track_subs)
         for _tid, track in self._tracks():
             self._add_listener(self._track_subs, track, "add_devices_listener", "remove_devices_listener", self._on_devices_changed)
+            self._add_listener(self._track_subs, track, "add_name_listener", "remove_name_listener", self._on_devices_changed)
+            self._add_device_listeners(track)
             tview = getattr(track, "view", None)
             if tview is not None:
                 self._add_listener(
@@ -230,6 +264,7 @@ class SynthexisBridge:
 
     def _on_devices_changed(self):
         self._inv_dirty = True
+        self._rebuild_track_listeners()
         self._on_focus_event()
 
     def _on_focus_event(self):
@@ -271,7 +306,7 @@ class SynthexisBridge:
                 if not name or _is_self(name):
                     continue
                 lookup = _device_lookup(dev)
-                if _is_instrument(dev):
+                if _is_instrument(dev) and not has_instrument:
                     has_instrument = True
                     rows.append(["gen", tid, name, "", tname, tid, tname, lookup])
                 else:
@@ -335,9 +370,16 @@ class SynthexisBridge:
         if not name or _is_self(name):
             return {"fx": None, "ch": None, "plugin": ""}
         for tid, track in self._tracks():
+            seen_inst = False
             for slot, dev in enumerate(_iter_devices(track)):
-                if dev is sel_dev:
-                    if _is_instrument(dev):
+                dname = str(getattr(dev, "name", "") or "")
+                is_first_inst = _is_instrument(dev) and not _is_self(dname) and not seen_inst
+                if is_first_inst:
+                    seen_inst = True
+                # Boost.Python returns distinct wrapper objects across property
+                # accesses, so compare with == rather than `is`.
+                if dev == sel_dev:
+                    if is_first_inst:
                         return {"fx": None, "ch": tid, "plugin": name}
                     return {"fx": [tid, slot], "ch": None, "plugin": name}
         return {"fx": None, "ch": None, "plugin": ""}
@@ -353,12 +395,20 @@ class SynthexisBridge:
         if getattr(param, "is_quantized", False):
             val = max(lo, min(hi, float(round(val))))
         now = time.monotonic()
-        if key not in self._gestures:
+        started = key not in self._gestures
+        if started:
             begin = getattr(param, "begin_gesture", None)
             if begin:
                 _safe(begin)
+        try:
+            param.value = val
+        except Exception as e:
+            if started:
+                end = getattr(param, "end_gesture", None)
+                if end:
+                    _safe(end)
+            return {"error": str(e)}
         self._gestures[key] = (param, now)
-        param.value = val
         return {"ok": True}
 
     def _expire_gestures(self, now):
@@ -429,8 +479,33 @@ class SynthexisBridge:
             return {"ok": True}
         return {"error": "unknown cmd " + str(op)}
 
+    def receive_midi_chunk(self, midi_chunk):
+        for msg in midi_chunk:
+            self.receive_midi(msg)
+
     def receive_midi(self, midi_bytes):
-        data = tuple(midi_bytes)
+        data = bytes(midi_bytes)
+        if not data:
+            return
+        # Fast path for a complete single-packet SysEx frame.
+        if not self._rx_buf and data[0] == 0xF0 and data[-1] == 0xF7:
+            self._on_sysex(data)
+            return
+        for b in data:
+            if b == 0xF0:
+                self._rx_buf.clear()
+                self._rx_buf.append(b)
+            elif self._rx_buf:
+                if len(self._rx_buf) >= MAX_FRAME:
+                    self._rx_buf.clear()
+                    continue
+                self._rx_buf.append(b)
+                if b == 0xF7:
+                    frame = bytes(self._rx_buf)
+                    self._rx_buf.clear()
+                    self._on_sysex(frame)
+
+    def _on_sysex(self, data):
         if len(data) == 6 and data[0] == 0xF0 and data[1] == 0x7E and data[3] == 0x06 and data[4] == 0x01 and data[5] == 0xF7:
             self._send_raw((0xF0, 0x7E, 0x7F, 0x06, 0x02) + IDENTITY + (0xF7,))
             return

@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::signal::{Sample, SIG_TRIANGLE};
 
@@ -49,6 +49,23 @@ impl Demand {
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
+static DEMAND_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Wakes threads waiting in `wait_demand` when camera or editor demand changes.
+pub fn notify_demand() {
+    let mut g = DEMAND_WAKE.0.lock();
+    *g = g.wrapping_add(1);
+    DEMAND_WAKE.1.notify_all();
+}
+
+/// Sleeps until `notify_demand` fires or `timeout` elapses.
+pub fn wait_demand(timeout: Duration) {
+    let mut g = DEMAND_WAKE.0.lock();
+    let start = *g;
+    if *g == start {
+        DEMAND_WAKE.1.wait_for(&mut g, timeout);
+    }
+}
 
 /// The last skeleton of each hand (L, R) with its capture time, in preview
 /// coordinates, for the window's hand map; perception writes it.

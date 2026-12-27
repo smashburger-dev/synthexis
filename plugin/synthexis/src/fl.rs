@@ -680,13 +680,19 @@ fn run_script_bridge(
         (None, None)
     };
     let (tx, frames) = unbounded();
-    let ports = match open_ports(tx) {
-        Ok(p) => p,
-        Err(e) => {
-            log(&format!("bridge: {e}"));
-            b.update(|v| v.link = Link::Down(e));
-            // Wait until the user switches DAW or exits.
-            return reconfigure.recv().is_ok();
+    let ports = loop {
+        match open_ports(tx.clone()) {
+            Ok(p) => break p,
+            Err(e) => {
+                if b.view().link != Link::Down(e.clone()) {
+                    log(&format!("bridge: {e}"));
+                    b.update(|v| v.link = Link::Down(e));
+                }
+                select! {
+                    recv(reconfigure) -> r => return r.is_ok(),
+                    default(RETRY) => {}
+                }
+            }
         }
     };
     log(&format!("bridge: MIDI ports open ({host:?})"));

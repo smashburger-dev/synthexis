@@ -352,11 +352,45 @@ fn host_declares_camera() -> bool {
         .is_some_and(|info| info.objectForKey(ns_string!("NSCameraUsageDescription")).is_some())
 }
 
+/// True when the hosting process lacks camera usage permission and is not
+/// already authorized, so capture must go through `synthexis.app`.
+pub fn needs_relay() -> bool {
+    !host_declares_camera() && auth_status_string() != "authorized"
+}
+
+/// Requests camera permission only (used by the installer so Logic Pro's
+/// helper is already authorized before first launch). Returns 0 when
+/// authorized, 2 otherwise.
+pub fn request_camera_permission_only() -> i32 {
+    let status = auth_status_string();
+    if status == "authorized" {
+        log::log("camera-perm: already authorized");
+        return 0;
+    }
+    if status == "notDetermined" {
+        if let Some(media) = unsafe { AVMediaTypeVideo } {
+            let done = RcBlock::new(move |granted: objc2::runtime::Bool| {
+                log::log(&format!("camera-perm: access granted={}", granted.as_bool()));
+            });
+            unsafe {
+                AVCaptureDevice::requestAccessForMediaType_completionHandler(media, &done)
+            };
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while auth_status_string() == "notDetermined" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let final_status = auth_status_string();
+    log::log(&format!("camera-perm: status={final_status}"));
+    if final_status == "authorized" { 0 } else { 2 }
+}
+
 fn run_session(shared: Arc<EngineShared>) {
     // Nothing happens (no permission prompt either, e.g. during a plugin
     // scan) until a window or a route needs the camera.
     while !crate::engine::engine().demand().camera {
-        std::thread::sleep(POLL);
+        crate::engine::wait_demand(POLL);
     }
     // A host without a usage string gets no request (could crash TCC).
     // Access granted earlier still works; otherwise relay through
@@ -370,6 +404,7 @@ fn run_session(shared: Arc<EngineShared>) {
     }
     // Permission gate, same as the probe.
     if auth_status_string() == "notDetermined" {
+        *shared.auth_status.lock() = "notDetermined".into();
         if let Some(media) = unsafe { AVMediaTypeVideo } {
             let s2 = shared.clone();
             let done = RcBlock::new(move |granted: objc2::runtime::Bool| {
@@ -385,29 +420,34 @@ fn run_session(shared: Arc<EngineShared>) {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    let status = auth_status_string();
+    let mut status = auth_status_string();
     *shared.auth_status.lock() = status.clone();
     log::log(&format!("camera authorizationStatus = {status}"));
     if status != "authorized" {
-        log::log("camera not authorized, capture disabled");
-        return;
+        log::log("camera not authorized yet, waiting for permission change");
+        while status != "authorized" {
+            std::thread::sleep(Duration::from_secs(1));
+            let next = auth_status_string();
+            if next != status {
+                status = next;
+                *shared.auth_status.lock() = status.clone();
+                log::log(&format!("camera authorizationStatus = {status}"));
+            }
+        }
     }
 
     unsafe {
         let media = match AVMediaTypeVideo { Some(m) => m, None => return };
         // Explicit built-in camera — never Continuity/virtual cameras.
         let device = {
-            use objc2_av_foundation::AVCaptureDeviceTypeBuiltInWideAngleCamera;
-            let devices = AVCaptureDevice::devices();
-            let mut found = None;
-            for i in 0..devices.len() {
-                let d = devices.objectAtIndex(i);
-                if &*d.deviceType() == AVCaptureDeviceTypeBuiltInWideAngleCamera {
-                    found = Some(d);
-                    break;
-                }
-            }
-            match found.or_else(|| AVCaptureDevice::defaultDeviceWithMediaType(media)) {
+            use objc2_av_foundation::{AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera};
+            match AVCaptureDevice::defaultDeviceWithDeviceType_mediaType_position(
+                AVCaptureDeviceTypeBuiltInWideAngleCamera,
+                Some(media),
+                AVCaptureDevicePosition::Unspecified,
+            )
+            .or_else(|| AVCaptureDevice::defaultDeviceWithMediaType(media))
+            {
                 Some(d) => d,
                 None => {
                     log::log("no built-in video capture device");
@@ -494,7 +534,7 @@ fn run_session(shared: Arc<EngineShared>) {
                 shared.running.store(false, Ordering::Relaxed);
                 log::log(&format!("capture session stopped, nothing needed it for {} s", IDLE_STOP.as_secs()));
             }
-            std::thread::sleep(POLL);
+            crate::engine::wait_demand(POLL);
         }
     }
 }

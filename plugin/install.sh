@@ -100,6 +100,10 @@ mkdir -p "$APP"
 rm -rf "$APP/synthexis.app"
 cp -R "$BUNDLED"/synthexis.app "$APP/"
 echo "installed synthexis.app -> $APP/synthexis.app"
+printf '1' > "$APP/.permission-request"
+echo "checking camera permission for Logic Pro helper (allow if macOS prompts)..."
+/usr/bin/open -W -n -a "$APP/synthexis.app" --args --request-camera-permission 2>/dev/null || true
+rm -f "$APP/.permission-request"
 
 # FL device script. With it in place FL sets up the plugin's "synthexis"
 # MIDI ports itself (fl/device_synthexis_bridge.py, header). FL reads the

@@ -30,7 +30,7 @@ synthexis has no synth of its own. It drives instruments and effects in FL Studi
 
 - **FL Studio:** add synthexis from the plug-in list and allow camera access. The bridge links automatically.
 - **Ableton Live 12:** in Settings > Link, Tempo & MIDI, select Control Surface `synthexis_bridge` with Input and Output `synthexis`, then load synthexis as a VST3 instrument.
-- **Logic Pro:** load synthexis as an AU Instrument. The first camera start launches `synthexis.app` once for camera permission. On any parameter route, press `Cmd+L` in Logic, click a knob, then click Learn in synthexis.
+- **Logic Pro:** load synthexis as an AU Instrument. `install.command` pre-checks camera permission for `synthexis.app` so Logic opens without an extra prompt. On any parameter route, press `Cmd+L` in Logic, click a knob, then click Learn in synthexis.
 
 Binaries are ad-hoc signed, not notarized; `install.command` clears the quarantine flag. History: [CHANGELOG.md](CHANGELOG.md). Building from source: [plugin/README.md](plugin/README.md).
 
