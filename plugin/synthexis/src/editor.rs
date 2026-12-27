@@ -161,14 +161,47 @@ fn top_columns(width: f32) -> [Rect; 4] {
     [r(plugin_x, p), r(chat_x, chat), r(preset_x, p), r(plus_x, Tok::TOP_H)]
 }
 
-/// The host side of the window on macOS: the size of the NSView the host
-/// gave the editor.
+/// The host side of the window on macOS: view geometry and a hidden,
+/// click-through `NSTextView` keyboard proxy so Logic Pro (`AUHostingServiceXPC`)
+/// and Ableton Live treat typing in synthexis text fields as text input instead
+/// of firing global DAW shortcuts.
 #[allow(unsafe_code)]
 mod mac {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::OnceLock;
+
     use nih_plug_egui::egui::{vec2, Vec2};
     use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::NSRect;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::sel;
+    use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize};
+
+    const CMD_FLAG: usize = 1 << 20; // NSEventModifierFlagCommand
+    const TARGET_IVAR: &std::ffi::CStr = c"_sx_target";
+
+    /// True when `performKeyEquivalent:` should go to synthexis while a text
+    /// field is focused; false lets DAW global commands (Cmd+L Learn, Cmd+S
+    /// Save, Cmd+W/Q/H/M/,) pass through.
+    pub(super) fn should_capture_key_equivalent(flags: usize, key_code: u16) -> bool {
+        if (flags & CMD_FLAG) != 0 {
+            matches!(
+                key_code,
+                0x00 // A
+                | 0x06 // Z
+                | 0x07 // X
+                | 0x08 // C
+                | 0x09 // V
+                | 0x24 // Return
+                | 0x4C // NumpadEnter
+                | 0x33 // Backspace
+                | 0x75 // ForwardDelete
+                | 0x7B..=0x7E // Arrow keys
+            )
+        } else {
+            true
+        }
+    }
 
     /// The size in points of `view` (an `NSView *`, 0 when unknown).
     /// Runs on the main thread inside the editor's frame.
@@ -183,6 +216,259 @@ mod mac {
         // plain getter.
         let frame: NSRect = unsafe { msg_send![view, frame] };
         Some(vec2(frame.size.width as f32, frame.size.height as f32))
+    }
+
+    unsafe fn target_of(this: &AnyObject) -> *mut AnyObject {
+        let Some(ivar) = this.class().instance_variable(TARGET_IVAR) else {
+            return ptr::null_mut();
+        };
+        let slot: *const *mut AnyObject = ivar.load_ptr(this);
+        *slot
+    }
+
+    unsafe fn set_target_of(this: &AnyObject, target: *mut AnyObject) {
+        if let Some(ivar) = this.class().instance_variable(TARGET_IVAR) {
+            let slot: *mut *mut AnyObject = ivar.load_ptr::<*mut AnyObject>(this);
+            *slot = target;
+        }
+    }
+
+    extern "C-unwind" fn accepts_first_responder(_this: *mut AnyObject, _sel: Sel) -> Bool {
+        Bool::YES
+    }
+
+    extern "C-unwind" fn hit_test(_this: *mut AnyObject, _sel: Sel, _pt: NSPoint) -> *mut AnyObject {
+        ptr::null_mut()
+    }
+
+    extern "C-unwind" fn should_change_text(
+        _this: *mut AnyObject,
+        _sel: Sel,
+        _range: NSRange,
+        _replacement: *mut AnyObject,
+    ) -> Bool {
+        Bool::NO
+    }
+
+    extern "C-unwind" fn key_down(this: *mut AnyObject, _sel: Sel, event: *mut AnyObject) {
+        if this.is_null() {
+            return;
+        }
+        let target = unsafe { target_of(&*this) };
+        if !target.is_null() {
+            let _: () = unsafe { msg_send![target, keyDown: event] };
+        }
+    }
+
+    extern "C-unwind" fn key_up(this: *mut AnyObject, _sel: Sel, event: *mut AnyObject) {
+        if this.is_null() {
+            return;
+        }
+        let target = unsafe { target_of(&*this) };
+        if !target.is_null() {
+            let _: () = unsafe { msg_send![target, keyUp: event] };
+        }
+    }
+
+    extern "C-unwind" fn flags_changed(this: *mut AnyObject, _sel: Sel, event: *mut AnyObject) {
+        if this.is_null() {
+            return;
+        }
+        let target = unsafe { target_of(&*this) };
+        if !target.is_null() {
+            let _: () = unsafe { msg_send![target, flagsChanged: event] };
+        }
+    }
+
+    extern "C-unwind" fn perform_key_equivalent(this: *mut AnyObject, _sel: Sel, event: *mut AnyObject) -> Bool {
+        if this.is_null() {
+            return Bool::NO;
+        }
+        let win: *mut AnyObject = unsafe { msg_send![this, window] };
+        if win.is_null() {
+            return Bool::NO;
+        }
+        let first: *mut AnyObject = unsafe { msg_send![win, firstResponder] };
+        if first != this {
+            return Bool::NO;
+        }
+        let flags: usize = unsafe { msg_send![event, modifierFlags] };
+        let key_code: u16 = unsafe { msg_send![event, keyCode] };
+        if !should_capture_key_equivalent(flags, key_code) {
+            return Bool::NO;
+        }
+        let target = unsafe { target_of(&*this) };
+        if !target.is_null() {
+            let _: () = unsafe { msg_send![target, keyDown: event] };
+            Bool::YES
+        } else {
+            Bool::NO
+        }
+    }
+
+    pub(super) fn proxy_class() -> Option<&'static AnyClass> {
+        static CLS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+        *CLS.get_or_init(|| {
+            if let Some(existing) = AnyClass::get(c"SynthexisKeyProxy") {
+                return Some(existing);
+            }
+            let super_cls = AnyClass::get(c"NSTextView")?;
+            let mut b = ClassBuilder::new(c"SynthexisKeyProxy", super_cls)?;
+            b.add_ivar::<*mut c_void>(TARGET_IVAR);
+            unsafe {
+                b.add_method(sel!(acceptsFirstResponder), accepts_first_responder as extern "C-unwind" fn(*mut AnyObject, Sel) -> Bool);
+                b.add_method(sel!(hitTest:), hit_test as extern "C-unwind" fn(*mut AnyObject, Sel, NSPoint) -> *mut AnyObject);
+                b.add_method(sel!(shouldChangeTextInRange:replacementString:), should_change_text as extern "C-unwind" fn(*mut AnyObject, Sel, NSRange, *mut AnyObject) -> Bool);
+                b.add_method(sel!(keyDown:), key_down as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                b.add_method(sel!(keyUp:), key_up as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                b.add_method(sel!(flagsChanged:), flags_changed as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+                b.add_method(sel!(performKeyEquivalent:), perform_key_equivalent as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool);
+            }
+            Some(b.register())
+        })
+    }
+
+    unsafe fn find_baseview(host_view: *mut AnyObject) -> *mut AnyObject {
+        let subviews: *mut AnyObject = msg_send![host_view, subviews];
+        if subviews.is_null() {
+            return ptr::null_mut();
+        }
+        let count: usize = msg_send![subviews, count];
+        let mut last = ptr::null_mut();
+        for i in 0..count {
+            let v: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+            if v.is_null() {
+                continue;
+            }
+            last = v;
+            let cls: *const AnyClass = msg_send![v, class];
+            if !cls.is_null() && (*cls).name().to_string_lossy().starts_with("BaseviewNSView_") {
+                return v;
+            }
+        }
+        last
+    }
+
+    #[derive(Default)]
+    pub struct KeyProxy {
+        proxy: usize,
+        baseview: usize,
+        prev: usize,
+        active: bool,
+        logged: bool,
+    }
+
+    impl KeyProxy {
+        pub fn attach(&mut self, host_view: usize) {
+            self.detach();
+            if host_view == 0 {
+                return;
+            }
+            let Some(cls) = proxy_class() else { return };
+            unsafe {
+                let host = host_view as *mut AnyObject;
+                let baseview = find_baseview(host);
+                if baseview.is_null() {
+                    return;
+                }
+                let raw: *mut AnyObject = msg_send![cls, alloc];
+                let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+                let proxy: *mut AnyObject = msg_send![raw, initWithFrame: frame];
+                if proxy.is_null() {
+                    return;
+                }
+                let _: () = msg_send![proxy, setAlphaValue: 0.0_f64];
+                let _: () = msg_send![proxy, setDrawsBackground: Bool::NO];
+                let _: () = msg_send![proxy, setEditable: Bool::YES];
+                let _: () = msg_send![proxy, setSelectable: Bool::YES];
+                let _: () = msg_send![proxy, setRichText: Bool::NO];
+                let _: () = msg_send![proxy, setAutomaticQuoteSubstitutionEnabled: Bool::NO];
+                let _: () = msg_send![proxy, setAutomaticDashSubstitutionEnabled: Bool::NO];
+                let _: () = msg_send![proxy, setAutomaticTextReplacementEnabled: Bool::NO];
+                let _: () = msg_send![proxy, setAutomaticSpellingCorrectionEnabled: Bool::NO];
+                set_target_of(&*proxy, baseview);
+                let _: () = msg_send![host, addSubview: proxy];
+                self.proxy = proxy as usize;
+                self.baseview = baseview as usize;
+            }
+        }
+
+        /// Returns `true` when the proxy just claimed `firstResponder`.
+        pub fn sync(&mut self, wants_kb: bool, pointer_pressed: bool) -> bool {
+            if self.proxy == 0 {
+                return false;
+            }
+            let proxy = self.proxy as *mut AnyObject;
+            unsafe {
+                let win: *mut AnyObject = msg_send![proxy, window];
+                if win.is_null() {
+                    return false;
+                }
+                let cur: *mut AnyObject = msg_send![win, firstResponder];
+                if wants_kb {
+                    let is_key: Bool = msg_send![win, isKeyWindow];
+                    if cur != proxy && (!self.active || pointer_pressed || is_key.as_bool()) {
+                        if !cur.is_null() && cur != proxy && cur != (self.baseview as *mut AnyObject) {
+                            if self.prev != 0 {
+                                let _: () = msg_send![self.prev as *mut AnyObject, release];
+                            }
+                            let retained: *mut AnyObject = msg_send![cur, retain];
+                            self.prev = retained as usize;
+                        }
+                        let ok: Bool = msg_send![win, makeFirstResponder: proxy];
+                        self.active = ok.as_bool();
+                        if ok.as_bool() && !self.logged {
+                            self.logged = true;
+                            crate::log::log("editor: keyboard proxy active (NSTextView)");
+                        }
+                        return ok.as_bool();
+                    }
+                } else if self.active {
+                    self.active = false;
+                    if cur == proxy {
+                        let restore = if self.prev != 0 { self.prev } else { self.baseview };
+                        if restore != 0 {
+                            let _: Bool = msg_send![win, makeFirstResponder: restore as *mut AnyObject];
+                        }
+                    }
+                    if self.prev != 0 {
+                        let _: () = msg_send![self.prev as *mut AnyObject, release];
+                        self.prev = 0;
+                    }
+                }
+            }
+            false
+        }
+
+        pub fn detach(&mut self) {
+            if self.proxy != 0 {
+                let proxy = self.proxy as *mut AnyObject;
+                unsafe {
+                    set_target_of(&*proxy, ptr::null_mut());
+                    let win: *mut AnyObject = msg_send![proxy, window];
+                    if !win.is_null() {
+                        let cur: *mut AnyObject = msg_send![win, firstResponder];
+                        if cur == proxy {
+                            let restore = if self.prev != 0 { self.prev } else { self.baseview };
+                            if restore != 0 {
+                                let _: Bool = msg_send![win, makeFirstResponder: restore as *mut AnyObject];
+                            }
+                        }
+                    }
+                    let _: () = msg_send![proxy, removeFromSuperview];
+                    let _: () = msg_send![proxy, release];
+                }
+                self.proxy = 0;
+            }
+            if self.prev != 0 {
+                unsafe {
+                    let _: () = msg_send![self.prev as *mut AnyObject, release];
+                }
+                self.prev = 0;
+            }
+            self.baseview = 0;
+            self.active = false;
+        }
     }
 }
 
@@ -393,12 +679,14 @@ fn skeletons(painter: &egui::Painter, img: Rect, uv: Rect, lit: &[(String, crate
 
 struct EditorHandle {
     host: Arc<AtomicUsize>,
+    key_proxy: Arc<parking_lot::Mutex<mac::KeyProxy>>,
     _inner: Box<dyn Any + Send>,
 }
 
 impl Drop for EditorHandle {
     fn drop(&mut self) {
-        // before the inner editor (and the host's view) goes
+        // detach the keyboard proxy and clear host before the inner editor closes
+        self.key_proxy.lock().detach();
         self.host.store(0, Ordering::Release);
         OPEN_EDITORS.fetch_sub(1, Ordering::AcqRel);
     }
@@ -408,6 +696,7 @@ struct Wrap {
     inner: Box<dyn Editor>,
     /// The host's NSView while the editor is open, else 0.
     host: Arc<AtomicUsize>,
+    key_proxy: Arc<parking_lot::Mutex<mac::KeyProxy>>,
 }
 
 impl Editor for Wrap {
@@ -420,7 +709,8 @@ impl Editor for Wrap {
         };
         let inner = self.inner.spawn(p, c);
         self.host.store(view, Ordering::Release);
-        Box::new(EditorHandle { host: self.host.clone(), _inner: inner })
+        self.key_proxy.lock().attach(view);
+        Box::new(EditorHandle { host: self.host.clone(), key_proxy: self.key_proxy.clone(), _inner: inner })
     }
     fn size(&self) -> (u32, u32) { self.inner.size() }
     fn set_scale_factor(&self, f: f32) -> bool { self.inner.set_scale_factor(f) }
@@ -870,6 +1160,10 @@ struct UiState {
     opened: Instant,
     /// The host's NSView (Wrap).
     host: Arc<AtomicUsize>,
+    key_proxy: Arc<parking_lot::Mutex<mac::KeyProxy>>,
+    /// Restores egui focus for one frame if baseview resigned first responder
+    /// while our `NSTextView` keyboard proxy took over.
+    reassert_focus: Option<Id>,
     /// `SYNTHEXIS_UI_SHOT`: the mockup state the first frame sets up.
     shot: Option<String>,
     /// `SYNTHEXIS_UI_SCROLL`: the panel area's scroll offset in the
@@ -1300,6 +1594,7 @@ fn shot_inventory() -> (Vec<crate::fl::Target>, Vec<crate::fl::ChannelRow>) {
 pub fn make_editor(params: Arc<SynthexisParams>, shared: Arc<EngineShared>, writer: Arc<Writer>) -> Option<Box<dyn Editor>> {
     let state = params.editor_state.clone();
     let host = Arc::new(AtomicUsize::new(0));
+    let key_proxy = Arc::new(parking_lot::Mutex::new(mac::KeyProxy::default()));
     let inner = create_egui_editor(
         state,
         {
@@ -1323,6 +1618,8 @@ pub fn make_editor(params: Arc<SynthexisParams>, shared: Arc<EngineShared>, writ
                 advanced: false,
                 opened: Instant::now(),
                 host: host.clone(),
+                key_proxy: key_proxy.clone(),
+                reassert_focus: None,
                 shot: std::env::var("SYNTHEXIS_UI_SHOT").ok().filter(|s| !s.is_empty()),
                 shot_wall: None,
                 shot_chat: None,
@@ -1343,11 +1640,16 @@ pub fn make_editor(params: Arc<SynthexisParams>, shared: Arc<EngineShared>, writ
         },
         window,
     )?;
-    Some(Box::new(Wrap { inner, host }))
+    Some(Box::new(Wrap { inner, host, key_proxy }))
 }
 
 /// One frame of the window.
 fn window(ctx: &egui::Context, setter: &ParamSetter, s: &mut UiState) {
+    if let Some(id) = s.reassert_focus.take() {
+        if ctx.memory(|m| m.focused()).is_none() {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
     let store = settings::store();
     let cfg = store.get();
     let t = i18n::text(cfg.lang);
@@ -1486,6 +1788,12 @@ fn window(ctx: &egui::Context, setter: &ParamSetter, s: &mut UiState) {
     }
     // after the frame's own writes (an apply bumps state_gen)
     s.sync_view();
+    let wants_kb = ctx.wants_keyboard_input();
+    let focused = ctx.memory(|m| m.focused());
+    let pressed = ctx.input(|i| i.pointer.any_pressed());
+    if s.key_proxy.lock().sync(wants_kb, pressed) {
+        s.reassert_focus = focused;
+    }
 }
 
 /// The top section (2.5) at the top of `below` (the panel area under the
@@ -2418,6 +2726,55 @@ mod tests {
                 let want = Rect::from_two_pos(map_joint(img, uv, [b[0], b[1]]), map_joint(img, uv, [b[2], b[3]]));
                 assert!(face.center().distance(want.center()) < 0.01 && near(face.width(), want.width() * 1.08, 0.01), "{fit:?} {cam:?}: {face:?} {want:?}");
             }
+        }
+    }
+
+    #[test]
+    fn key_equivalent_policy_captures_editing_and_passes_daw_commands() {
+        let cmd = 1usize << 20;
+        // Editing shortcuts with Cmd stay in synthexis
+        for code in [0x00u16, 0x06, 0x07, 0x08, 0x09, 0x24, 0x4C, 0x33, 0x75, 0x7B, 0x7C, 0x7D, 0x7E] {
+            assert!(mac::should_capture_key_equivalent(cmd, code), "Cmd+{code:#x}");
+        }
+        // Plain keys, Space, Esc, Tab stay in synthexis while editing
+        for code in [0x00u16, 0x0F, 0x2E, 0x30, 0x31, 0x33, 0x35] {
+            assert!(mac::should_capture_key_equivalent(0, code), "plain {code:#x}");
+        }
+        // Global DAW shortcuts pass through to Logic Pro / Ableton Live
+        for code in [
+            0x25u16, // Cmd+L (Learn)
+            0x01,    // Cmd+S (Save)
+            0x0D,    // Cmd+W (Close)
+            0x0C,    // Cmd+Q (Quit)
+            0x04,    // Cmd+H (Hide)
+            0x2E,    // Cmd+M (Minimize)
+            0x2B,    // Cmd+, (Settings)
+        ] {
+            assert!(!mac::should_capture_key_equivalent(cmd, code), "Cmd+{code:#x} must pass through");
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn key_proxy_class_conforms_to_nstext_and_is_click_through() {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+        let cls = mac::proxy_class().expect("SynthexisKeyProxy class");
+        let nstext = AnyClass::get(c"NSText").expect("NSText class");
+        unsafe {
+            let raw: *mut AnyObject = msg_send![cls, alloc];
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+            let obj: *mut AnyObject = msg_send![raw, initWithFrame: frame];
+            assert!(!obj.is_null());
+            let is_text: Bool = msg_send![obj, isKindOfClass: nstext];
+            let accepts: Bool = msg_send![obj, acceptsFirstResponder];
+            let hit: *mut AnyObject = msg_send![obj, hitTest: NSPoint::new(0.0, 0.0)];
+            let _: () = msg_send![obj, release];
+            assert!(is_text.as_bool(), "proxy must inherit from NSText");
+            assert!(accepts.as_bool(), "proxy must accept first responder");
+            assert!(hit.is_null(), "proxy must be click-through");
         }
     }
 }

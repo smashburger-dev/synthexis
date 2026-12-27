@@ -1145,7 +1145,7 @@ mod tests {
     }
 
     fn param(plugin: &str, name: &str) -> NodeTarget {
-        NodeTarget::Param { plugin: plugin.into(), name: name.into(), inst: format!("gen:0:{plugin}") }
+        NodeTarget::Param { plugin: plugin.into(), name: name.into(), inst: format!("gen:0:{plugin}"), index: 0 }
     }
 
     fn edge(signal: &str, target: NodeTarget, pending: bool) -> EdgeIn {

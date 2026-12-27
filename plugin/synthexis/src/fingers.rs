@@ -765,11 +765,17 @@ fn param_src(owner: Owner) -> Option<Src> {
 /// second click (glass::arm_x); none: "Not routed yet. Type it in the
 /// chat above." Returns the (signal, target) whose `x` confirmed.
 pub(crate) fn param_list(ui: &mut Ui, edges: &[&EdgeIn], t: &Text) -> Option<(String, NodeTarget)> {
+    param_list_with(ui, edges, fl::bridge(), t)
+}
+
+fn param_list_with(ui: &mut Ui, edges: &[&EdgeIn], bridge: &fl::Bridge, t: &Text) -> Option<(String, NodeTarget)> {
     if edges.is_empty() {
         hint(ui, t.f_param_none);
         return None;
     }
     let mut gone = None;
+    let logic = (bridge.host() == crate::host::Host::Logic).then_some(bridge);
+    let mut has_unlearned = false;
     for (i, e) in edges.iter().enumerate() {
         let mut line = format!("{} → {}", graph::signal_label(&e.signal, t), graph::target_label(&e.target));
         if e.pending {
@@ -787,8 +793,28 @@ pub(crate) fn param_list(ui: &mut Ui, edges: &[&EdgeIn], t: &Text) -> Option<(St
             }
             right = left - Tok::GAP;
         }
+        if let (Some(b), NodeTarget::Param { inst, index, .. }) = (logic, &e.target) {
+            if let Some(key) = fl::Key::parse(inst) {
+                if b.cc_info(&key, *index).is_some_and(|(_, _, _, learned)| !learned) {
+                    has_unlearned = true;
+                }
+                let btn_area = Rect::from_min_max(pos2(row.left(), row.top()), pos2(right.max(row.left()), row.bottom()));
+                let mut r_ui = ui.new_child(UiBuilder::new().max_rect(btn_area).layout(Layout::right_to_left(Align::Center)));
+                r_ui.spacing_mut().item_spacing.x = Tok::GAP;
+                let before = r_ui.cursor().right();
+                crate::sentence::learn_button(&mut r_ui, b, &key, *index, t);
+                let after = r_ui.cursor().right();
+                if after < before {
+                    right = after - Tok::GAP;
+                }
+            }
+        }
         let g = glass::galley(ui, &glass::fit(ui, &line, Tok::BODY, (right - row.left()).max(0.0)), Tok::BODY);
         glass::text_at(ui.painter(), pos2(row.left(), row.center().y - g.size().y / 2.0), g, white(a));
+    }
+    if has_unlearned {
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(t.logic_learn_guide).size(Tok::BODY).color(Color32::from_rgb(255, 200, 120))).wrap());
     }
     gone
 }
@@ -3148,6 +3174,37 @@ impl Fingers {
             let (confirmed, _) = glass::arm_x(ui, x_id(i), xr(r), r, t.remove_hover, t.unmap_arm);
             if confirmed {
                 self.route_edit.unmap.extend(routes.into_iter().map(|e| (e.signal, e.target)));
+            }
+        }
+        if fl::bridge().host() == crate::host::Host::Logic {
+            let b = fl::bridge();
+            let mut logic_targets: Vec<(fl::Key, u32, String)> = Vec::new();
+            for e in &edges {
+                if let NodeTarget::Param { plugin, name, inst, index } = &e.target {
+                    if let Some(key) = fl::Key::parse(inst) {
+                        if !logic_targets.iter().any(|(k, idx, _)| *k == key && *idx == *index) {
+                            let label = if plugin.is_empty() { name.clone() } else { format!("{plugin} · {name}") };
+                            logic_targets.push((key, *index, label));
+                        }
+                    }
+                }
+            }
+            if !logic_targets.is_empty() {
+                ui.add_space(Tok::GAP);
+                let mut has_unlearned = false;
+                for (key, index, label) in &logic_targets {
+                    if b.cc_info(key, *index).is_some_and(|(_, _, _, learned)| !learned) {
+                        has_unlearned = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = Tok::GAP;
+                        ui.label(RichText::new(label).size(Tok::BODY).color(white(Tok::VALUE)));
+                        crate::sentence::learn_button(ui, b, key, *index, t);
+                    });
+                }
+                if has_unlearned {
+                    ui.add(egui::Label::new(RichText::new(t.logic_learn_guide).size(Tok::BODY).color(Color32::from_rgb(255, 200, 120))).wrap());
+                }
             }
         }
         let (Some(f), Some((anchor, resp))) = (self.route_edit.finding.clone(), owner) else {
@@ -5665,8 +5722,8 @@ mod tests {
     /// pick another view; Discard goes back where it was.
     #[test]
     fn keep_leaves_the_view_on_routes() {
-        let freq = |pending| EdgeIn { signal: "cam0.hand.L.openness".into(), target: NodeTarget::Param { plugin: "Serum 2".into(), name: "Filter 1 Freq".into(), inst: "gen:0:Serum 2".into() }, pending };
-        let res = EdgeIn { signal: "cam0.hand.R.y".into(), target: NodeTarget::Param { plugin: "Serum 2".into(), name: "Filter 1 Res".into(), inst: "gen:0:Serum 2".into() }, pending: true };
+        let freq = |pending| EdgeIn { signal: "cam0.hand.L.openness".into(), target: NodeTarget::Param { plugin: "Serum 2".into(), name: "Filter 1 Freq".into(), inst: "gen:0:Serum 2".into(), index: 0 }, pending };
+        let res = EdgeIn { signal: "cam0.hand.R.y".into(), target: NodeTarget::Param { plugin: "Serum 2".into(), name: "Filter 1 Res".into(), inst: "gen:0:Serum 2".into(), index: 1 }, pending: true };
         let mut w = Win::new(Play::Note { pitch: 60, vel: 100 }, false);
         w.routing = Routing { edges: vec![freq(true)], focus: true, batch: 3 };
         w.frame(vec![]);
@@ -5704,7 +5761,7 @@ mod tests {
     /// movements; a pick asks the window to retarget, the x to remove.
     #[test]
     fn routes_boxes_retarget_and_the_x_removes() {
-        let target = NodeTarget::Param { plugin: "Serum 2".into(), name: "Filter 1 Freq".into(), inst: "gen:0:Serum 2".into() };
+        let target = NodeTarget::Param { plugin: "Serum 2".into(), name: "Filter 1 Freq".into(), inst: "gen:0:Serum 2".into(), index: 0 };
         let sig = "cam0.hand.L.openness";
         let mut w = Win::new(Play::Note { pitch: 60, vel: 100 }, false);
         w.routing = Routing { edges: vec![EdgeIn { signal: sig.into(), target: target.clone(), pending: false }], focus: false, batch: 0 };
@@ -5810,6 +5867,43 @@ mod tests {
     }
 
     #[test]
+    fn param_list_shows_logic_bind_button_and_guide_for_unlearned_routes() {
+        let dir = std::env::temp_dir().join(format!("synthexis-fingers-logic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (st, _rx) = crate::logic::LogicState::new(dir.join("logic_cc.json"));
+        let b = fl::Bridge::detached();
+        b.set_logic_state(Some(st));
+        b.update(|v| {
+            v.host = crate::host::Host::Logic;
+            v.link = fl::Link::Up;
+            v.loaded = true;
+        });
+        let target = NodeTarget::Param {
+            plugin: "Timeless 3".into(),
+            name: "Mix".into(),
+            inst: "logic:2:574:Timeless 3".into(),
+            index: 279,
+        };
+        let edges = [edge("cam0.hand.L.pinch", target, false)];
+        let refs: Vec<&EdgeIn> = edges.iter().collect();
+        let ctx = Context::default();
+        crate::glass::style(&ctx);
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 200.0))), ..Default::default() };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = param_list_with(ui, &refs, b, &EN);
+            });
+        });
+        let mut texts = Vec::new();
+        for c in &out.shapes {
+            walk_texts(&c.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|(s, _)| s == "Bind CC16"), "missing Bind CC16: {texts:?}");
+        assert!(texts.iter().any(|(s, _)| s == EN.logic_learn_guide), "missing guide: {texts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn key_shows_root_before_mode() {
         let ctx = Context::default();
         crate::glass::style(&ctx);
@@ -5879,7 +5973,7 @@ mod tests {
     }
 
     fn param(plugin: &str, name: &str) -> NodeTarget {
-        NodeTarget::Param { plugin: plugin.into(), name: name.into(), inst: format!("gen:0:{plugin}") }
+        NodeTarget::Param { plugin: plugin.into(), name: name.into(), inst: format!("gen:0:{plugin}"), index: 0 }
     }
 
     /// The hands' canvases as `hands` places them in a content `width` wide.

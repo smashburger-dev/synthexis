@@ -121,11 +121,17 @@ texts! {
     host_auto: "Auto", "Auto";
     host_note: "Auto detects FL Studio, Ableton Live, or Logic Pro. Changing this switches the bridge right away.", "Auto erkennt FL Studio, Ableton Live oder Logic Pro. Ein Wechsel schaltet die Bridge sofort um.";
     ableton_waiting: "Waiting for Ableton Live", "Warte auf Ableton Live";
-    ableton_no_answer: "Ableton Live does not answer. In Settings > Link, Tempo & MIDI pick Control Surface \"synthexis_bridge\" with Input and Output \"synthexis\".",
-        "Ableton Live antwortet nicht. Unter Einstellungen > Link, Tempo & MIDI die Bedienoberfläche \"synthexis_bridge\" mit Eingang und Ausgang \"synthexis\" wählen.";
+    ableton_no_answer: "Ableton Live does not answer. Load synthexis on a track first (opens the \"synthexis\" port), then in Settings > Link, Tempo & MIDI pick Control Surface \"synthexis_bridge\" with Input and Output \"synthexis\".",
+        "Ableton Live antwortet nicht. Erst synthexis auf eine Spur laden (öffnet den Port \"synthexis\"), dann unter Einstellungen > Link, Tempo & MIDI Bedienoberfläche \"synthexis_bridge\" mit Eingang und Ausgang \"synthexis\" wählen.";
     follow_daw: "Follow DAW focus", "DAW-Fokus folgen";
     logic_picker_note: "Pick a plugin or name it in a sentence", "Plugin wählen oder im Satz nennen";
-    learn_btn: "Learn", "Lernen";
+    logic_in_project: "In this project", "In diesem Projekt";
+    logic_popular: "Common Logic plugins", "Häufige Logic-Plugins";
+    logic_search_hint: "Search 991 Logic & AU plugins…", "991 Logic- & AU-Plugins suchen…";
+    logic_bind_btn: "Bind CC{}", "Binden CC{}";
+    logic_bound_btn: "Ch{} CC{}", "Ch{} CC{}";
+    logic_learn_guide: "Logic Pro: press Cmd+L, click the parameter in your plugin, then click Bind CC (or move your hand). If Logic asks, choose Keep Both. Press Cmd+L again to finish.",
+        "Logic Pro: Cmd+L drücken, den Parameter im Plugin anklicken, dann Binden CC klicken (oder Hand bewegen). Falls Logic fragt, Beide behalten wählen. Mit Cmd+L beenden.";
     learning_btn: "CC{}…", "CC{}…";
     learn_hover: "In Logic: press Cmd+L, click the knob, then click Learn (Ch {} CC {})",
         "In Logic: Cmd+L drücken, Regler anklicken, dann Lernen klicken (Ch {} CC {})";
@@ -188,6 +194,7 @@ texts! {
     place_track: "Track {}", "Spur {}";
     place_ch: "Ch {}", "Kanal {}";
     fl_click_plugin: "Click a plugin window in FL", "Klicke in FL ein Plugin-Fenster an";
+    ableton_click_plugin: "Click a device in Ableton", "Klicke in Ableton ein Gerät an";
     // sentence field
     placeholder: "When I spread my fingers, open the filter", "Wenn ich die Finger spreize, Filter auf";
     loading: "Loading suggestions", "Lade Vorschläge";
@@ -576,7 +583,7 @@ mod tests {
         "set_not_calibrated", "set_project", "p_on", "p_live_off", "p_test_off", "p_speed_unit",
         // changed in v2
         "f_title", "follow_fl", "placeholder", "flip_hover", "remove_hover", "w_drop_scope", "fl_no_plugins",
-        "fl_click_plugin", "fl_waiting", "loading", "loader_failed", "no_data", "reading_classes", "f_no_channel",
+        "fl_click_plugin", "ableton_click_plugin", "fl_waiting", "loading", "loader_failed", "no_data", "reading_classes", "f_no_channel",
         "f_while_held", "f_toggle", "f_once", "f_start_now", "f_start_16", "f_start_beat", "f_start_bar", "f_size",
         "f_octave", "f_strum", "f_vel", "f_add_row", "fw_hit_plays", "p_speed", "p_bounces", "p_time", "p_max", "p_never",
         "p_vel", "p_faster", "p_pause", "p_burst", "p_target", "p_rest", "p_peak", "p_depth", "p_glide", "p_link",
@@ -591,7 +598,7 @@ mod tests {
         "face_overlay", "fo_eyes", "fo_values", "fo_note", "unmap_arm", "settings_title", "language", "set_typing", "completion", "diagnostics",
         // the profiles
         "profile_now", "profile_go", "profile_go_empty", "profile_switched", "profile_fresh",
-        "host_label", "host_auto", "ableton_waiting", "follow_daw", "logic_picker_note", "learn_btn", "learning_btn",
+        "host_label", "host_auto", "ableton_waiting", "follow_daw", "logic_picker_note", "logic_in_project", "logic_popular", "logic_search_hint", "logic_bind_btn", "logic_bound_btn", "logic_learn_guide", "learning_btn",
     ];
 
     /// The first letter is a capital, unless a value leads ("{} geladen":

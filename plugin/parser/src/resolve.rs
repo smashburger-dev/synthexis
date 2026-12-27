@@ -282,6 +282,34 @@ fn by_name<'a>(texts: &[String], pool: &[&'a Candidate<'a>], class: Option<&str>
         })
 }
 
+/// Ordered fallback class tiers when a plugin has no parameter of the exact
+/// class the parser emitted (e.g. Ableton Reverb labels Dry/Wet as
+/// `fx.reverb.mix`, not `fx.mix`; the parser emits `T:param:pitch` while
+/// plugins carry `osc.pitch` or `fx.pitch`). Specific effect mixes never fall
+/// back to generic `fx.mix` so "more reverb" cannot bind to distortion wet.
+fn class_fallbacks(class: &str) -> &'static [&'static [&'static str]] {
+    match class {
+        "pitch" => &[&["osc.pitch"], &["fx.pitch"], &["osc.fine"]],
+        "osc.pitch" => &[&["fx.pitch"], &["osc.fine"]],
+        "fx.pitch" => &[&["osc.pitch"], &["osc.fine"]],
+        "fx.mix" => &[&["fx.reverb.mix", "fx.delay.mix", "fx.mod.mix"]],
+        "env.decay" => &[&["fx.reverb.decay"]],
+        "fx.reverb.decay" => &[&["env.decay"]],
+        "filter.cutoff" => &[&["fx.eq.freq"], &["fx.tone"]],
+        "fx.eq.freq" => &[&["filter.cutoff"], &["fx.tone"]],
+        "fx.tone" => &[&["filter.cutoff"], &["fx.eq.freq"]],
+        "filter.resonance" => &[&["fx.eq.q"]],
+        "fx.eq.q" => &[&["filter.resonance"]],
+        "lfo.rate" => &[&["fx.mod.rate"]],
+        "fx.mod.rate" => &[&["lfo.rate"]],
+        "lfo.amount" => &[&["fx.mod.depth"], &["mod.amount"]],
+        "fx.mod.depth" => &[&["lfo.amount"], &["mod.amount"]],
+        "amp.gain" => &[&["osc.level"], &["fx.eq.gain"]],
+        "osc.level" => &[&["amp.gain"]],
+        _ => &[],
+    }
+}
+
 /// Binds one target; `texts` are the words that named it. Returns the
 /// binding and its name score (0 unless bound by name).
 fn bind(
@@ -341,7 +369,18 @@ fn bind(
     // 4. class: the parameters of the target's class, best name first; a
     // toggle takes a switch that names its effect ("Reverb On")
     let of_class: Vec<&Candidate> = match (class, toggle) {
-        (Some(c), _) => params.iter().filter(|p| p.class == c).collect(),
+        (Some(c), _) => {
+            let exact: Vec<&Candidate> = params.iter().filter(|p| p.class == c).collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                class_fallbacks(c)
+                    .iter()
+                    .map(|tier| params.iter().filter(|p| tier.contains(&p.class)).collect::<Vec<_>>())
+                    .find(|v| !v.is_empty())
+                    .unwrap_or_default()
+            }
+        }
         (None, Some(fx)) => switches.iter().copied().filter(|p| sim(fx, p.name) > 0.0).collect(),
         _ => Vec::new(),
     };
@@ -856,5 +895,38 @@ mod tests {
         assert_eq!(run(&["I:map", "<route>", "S:hand.pinch", "T:midi.note:", "</route>"], "pinch plays a lower note"), Some(false));
         assert_eq!(run(&["I:map", "<route>", "S:hand.pinch", "T:toggle:distortion", "</route>"], "pinch turns the drive down"), Some(false));
         assert_eq!(run(&["I:unmap", "<route>", "S:hand.pinch", "T:param:filter.cutoff", "</route>"], "pinch no longer lowers the filter"), Some(false));
+    }
+
+    #[test]
+    fn class_fallbacks_cover_stock_plugins_without_widening_specific_mix() {
+        let run = |token: &str, text: &str, ps: &[(u32, &'static str, &'static str)]| {
+            let it = items(&["I:map", "<route>", "S:hand.spread", token, "</route>"], text);
+            let spans = if text.is_empty() { vec![] } else { vec![tgt(text, text)] };
+            let r = resolve(&pin(&it, &[]), text, &spans, "fx:1000:0:Test", &cands(ps), &HashMap::new());
+            r[0].targets[0].bound.as_ref().map(|b| (b.index, b.name.as_str().to_string(), b.via))
+        };
+
+        // Ableton Reverb labels Dry/Wet as fx.reverb.mix; Delay/Chorus use fx.delay.mix / fx.mod.mix.
+        let ableton_reverb = [(0, "Decay Time", "fx.reverb.decay"), (1, "Dry/Wet", "fx.reverb.mix")];
+        assert_eq!(run("T:param:fx.mix", "", &ableton_reverb), Some((1, "Dry/Wet".into(), Via::Class)));
+        assert_eq!(run("T:param:fx.mix", "", &[(0, "Dry/Wet", "fx.delay.mix")]), Some((0, "Dry/Wet".into(), Via::Class)));
+        assert_eq!(run("T:param:fx.mix", "", &[(0, "Dry/Wet", "fx.mod.mix")]), Some((0, "Dry/Wet".into(), Via::Class)));
+
+        // Parser emits T:param:pitch; plugins label osc.pitch or fx.pitch.
+        assert_eq!(run("T:param:pitch", "", &[(2, "Transpose", "osc.pitch"), (3, "Fine", "osc.fine")]), Some((2, "Transpose".into(), Via::Class)));
+        assert_eq!(run("T:param:pitch", "", &[(4, "Pitch Shift", "fx.pitch")]), Some((4, "Pitch Shift".into(), Via::Class)));
+
+        // EQ / tone and Q fallbacks.
+        assert_eq!(run("T:param:filter.cutoff", "", &[(5, "Freq", "fx.eq.freq"), (6, "Tone", "fx.tone")]), Some((5, "Freq".into(), Via::Class)));
+        assert_eq!(run("T:param:filter.cutoff", "", &[(6, "Tone", "fx.tone")]), Some((6, "Tone".into(), Via::Class)));
+        assert_eq!(run("T:param:filter.resonance", "", &[(7, "Q", "fx.eq.q")]), Some((7, "Q".into(), Via::Class)));
+
+        // Exact class always wins over fallback.
+        let both = [(1, "Reverb Mix", "fx.reverb.mix"), (2, "Main Mix", "fx.mix")];
+        assert_eq!(run("T:param:fx.mix", "", &both), Some((2, "Main Mix".into(), Via::Class)));
+
+        // Specific reverb mix does not bind to a generic distortion Dry/Wet.
+        let dist = [(0, "Drive", "fx.drive"), (1, "Dry/Wet", "fx.mix")];
+        assert_eq!(run("T:param:fx.reverb.mix", "", &dist), None);
     }
 }

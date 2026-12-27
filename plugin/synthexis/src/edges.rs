@@ -13,7 +13,7 @@ pub enum NodeTarget {
     /// added when another instance has its name), the parameter name and
     /// the instance (fl::Key id), so two instances of one plugin are two
     /// targets.
-    Param { plugin: String, name: String, inst: String },
+    Param { plugin: String, name: String, inst: String, index: u32 },
     /// One of the 32 Signal macros (0-based).
     Macro(usize),
     /// A MIDI part, by its store id and name.
@@ -120,7 +120,7 @@ mod tests {
         assert!(r.edges.is_empty() && !r.focus && r.batch == 0);
         let e = EdgeIn { signal: "cam0.hand.left.spread".into(), target: NodeTarget::Macro(3), pending: true };
         assert_eq!(e.clone(), e);
-        assert_ne!(NodeTarget::Part { id: 1, name: "Kick".into() }, NodeTarget::Param { plugin: "Serum".into(), name: "Kick".into(), inst: "gen:0:Serum".into() });
+        assert_ne!(NodeTarget::Part { id: 1, name: "Kick".into() }, NodeTarget::Param { plugin: "Serum".into(), name: "Kick".into(), inst: "gen:0:Serum".into(), index: 0 });
     }
 
     fn target(key: fl::Key, track: u32) -> fl::Target {
@@ -149,7 +149,7 @@ mod tests {
         // the routes alone make twins; the same key twice does not
         assert!(Names::new([&gen(2), &gen(9)], &[]).is_twin("Serum 2"));
         assert!(!Names::new([&gen(2), &gen(2)], &[target(gen(2), 3)]).is_twin("Serum 2"));
-        let p = |plugin: &str, inst: &str| NodeTarget::Param { plugin: plugin.into(), name: "Filter 1 Freq".into(), inst: inst.into() };
+        let p = |plugin: &str, inst: &str| NodeTarget::Param { plugin: plugin.into(), name: "Filter 1 Freq".into(), inst: inst.into(), index: 0 };
         assert!(p("Serum 2", "gen:2:Serum 2").same(&p("Serum 2 (Track 3)", "gen:2:Serum 2")), "the label does not count");
         assert!(!p("Serum 2", "gen:2:Serum 2").same(&p("Serum 2", "gen:9:Serum 2")), "the instance does");
     }

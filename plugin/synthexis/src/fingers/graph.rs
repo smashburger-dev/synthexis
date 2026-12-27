@@ -496,7 +496,7 @@ mod tests {
     use crate::i18n::EN;
 
     fn param(plugin: &str, name: &str) -> NodeTarget {
-        NodeTarget::Param { plugin: plugin.into(), name: name.into(), inst: format!("gen:0:{plugin}") }
+        NodeTarget::Param { plugin: plugin.into(), name: name.into(), inst: format!("gen:0:{plugin}"), index: 0 }
     }
 
     fn e(signal: &str, target: NodeTarget, pending: bool) -> EdgeIn {
@@ -507,7 +507,7 @@ mod tests {
     /// two boxes, each under its own plugin label.
     #[test]
     fn two_instances_are_two_boxes_under_their_labels() {
-        let freq = |plugin: &str, inst: &str| NodeTarget::Param { plugin: plugin.into(), name: "Filter 1 Freq".into(), inst: inst.into() };
+        let freq = |plugin: &str, inst: &str| NodeTarget::Param { plugin: plugin.into(), name: "Filter 1 Freq".into(), inst: inst.into(), index: 0 };
         let edges = vec![e("cam0.hand.L.finger.thumb.tilt", freq("Serum 2 (Track 3)", "gen:2:Serum 2"), false), e("cam0.hand.R.x", freq("Serum 2 (Track 10)", "gen:9:Serum 2"), false)];
         let g = layout(&edges, 1176.0, &EN);
         let count = |k: NodeKind, s: &str| g.nodes.iter().filter(|n| n.kind == k && n.text == s).count();

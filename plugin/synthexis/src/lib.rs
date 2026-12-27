@@ -16,14 +16,18 @@ mod edges;
 mod editor;
 mod engine;
 mod fingers;
-mod fl;
+#[doc(hidden)]
+pub mod fl;
 mod glass;
 mod head_ui;
-mod host;
+#[doc(hidden)]
+pub mod host;
 mod i18n;
 mod log;
-mod logic;
-mod midi;
+#[doc(hidden)]
+pub mod logic;
+#[doc(hidden)]
+pub mod midi;
 mod param_find;
 mod params;
 mod pong;

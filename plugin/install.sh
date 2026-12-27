@@ -130,13 +130,10 @@ if [ -d "$HOME/Music/Ableton" ] || ls -d "/Applications/Ableton Live"* >/dev/nul
     echo "installed the Ableton Live Remote Script -> $LIVE_RS"
 fi
 
-# Logic Pro MIDI Device Script.
-if [ -d "/Applications/Logic Pro.app" ]; then
-    LOGIC_DS="$HOME/Library/Application Support/MIDI Device Scripts/synthexis/synthexis.device"
-    mkdir -p "$LOGIC_DS"
-    cp logic/synthexis.device/config.lua "$LOGIC_DS/"
-    echo "installed the Logic Pro MIDI Device Script -> $LOGIC_DS"
-fi
+# Logic Pro uses the plain CoreMIDI "synthexis control" and "synthexis notes"
+# virtual ports directly for Controller Assignments Learn (Cmd+L). No Lua
+# MIDI Device Script is installed because an empty script registers a stub
+# control surface with no items.
 
 # Perception students: data/models (train-students' working copies, a dev
 # override), else the tracked copies in plugin/models (a fresh clone has

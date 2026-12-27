@@ -26,8 +26,8 @@ from .bridge import SynthexisBridge
 def get_capabilities():
     return {
         PORTS_KEY: [
-            inport(props=[NOTES_CC, SCRIPT, REMOTE]),
-            outport(props=[SCRIPT]),
+            inport(port_name="synthexis", mac_name="synthexis", props=[NOTES_CC, SCRIPT, REMOTE]),
+            outport(port_name="synthexis", mac_name="synthexis", props=[SCRIPT]),
         ]
     }
 
