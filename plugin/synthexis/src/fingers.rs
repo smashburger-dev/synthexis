@@ -3841,7 +3841,7 @@ fn fl_view() -> (Vec<fl::ChannelRow>, bool, Option<u32>) {
     let v = fl::bridge().view();
     let focus = v.focus.as_ref().and_then(|k| match k.at {
         fl::At::Gen { ch } => Some(ch),
-        fl::At::Fx { .. } => None,
+        fl::At::Fx { .. } | fl::At::Logic { .. } => None,
     });
     (v.channels.clone(), v.link == fl::Link::Up && v.loaded, focus)
 }

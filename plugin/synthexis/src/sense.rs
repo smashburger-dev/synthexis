@@ -134,14 +134,89 @@ fn erf(x: f32) -> f32 {
     y.copysign(x)
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod mmap_file {
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    pub struct ReadOnlyMmap {
+        ptr: *const u8,
+        len: usize,
+    }
+
+    // SAFETY: The mapping is read-only and private (PROT_READ | MAP_PRIVATE)
+    // and stays immutable until Drop calls munmap.
+    unsafe impl Send for ReadOnlyMmap {}
+    // SAFETY: Same as Send — shared immutable access only.
+    unsafe impl Sync for ReadOnlyMmap {}
+
+    impl ReadOnlyMmap {
+        pub fn open(path: &Path) -> Result<Self, String> {
+            let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let len = f
+                .metadata()
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len() as usize;
+            if len == 0 {
+                return Err(format!("{}: file is empty", path.display()));
+            }
+            if len > isize::MAX as usize {
+                return Err(format!("{}: file too large to mmap", path.display()));
+            }
+            // SAFETY: len > 0 and fits in isize, fd is valid and open during mmap.
+            // Kernel keeps the mapping valid after the File closes on drop.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!(
+                    "{}: mmap failed: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self { ptr: ptr.cast::<u8>(), len })
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            // SAFETY: ptr is valid for len bytes for the lifetime of self.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for ReadOnlyMmap {
+        fn drop(&mut self) {
+            // SAFETY: ptr and len came from a successful libc::mmap call in open().
+            unsafe {
+                let _ = libc::munmap(self.ptr.cast_mut().cast::<libc::c_void>(), self.len);
+            }
+        }
+    }
+}
+
 pub struct Sense {
     classes: Vec<String>,
     buckets: u32,
     dim: usize,
     hidden: usize,
-    /// The embedding table stays f16 (half the memory, 31 MB for ps-v2);
-    /// mean() widens the rows it reads through `wide`, every f16 as f32.
-    emb: Vec<u16>,
+    /// The embedding table stays f16 and file-backed via read-only mmap
+    /// (~0 MB dirty heap RAM instead of 31+ MB); mean() widens the rows it
+    /// reads through `wide`, every f16 as f32.
+    #[cfg(unix)]
+    weights_mmap: mmap_file::ReadOnlyMmap,
+    #[cfg(not(unix))]
+    weights_buf: Vec<u8>,
+    emb_off: usize,
+    emb_len: usize,
     wide: Vec<f32>,
     hid_w: Vec<f32>,
     hid_b: Vec<f32>,
@@ -155,10 +230,19 @@ pub struct Sense {
 
 impl Sense {
     pub fn load(dir: &Path) -> Result<Sense, String> {
-        let read = |f: &str| std::fs::read(dir.join(f)).map_err(|e| format!("{}: {e}", dir.join(f).display()));
-        let meta: Value = serde_json::from_slice(&read("meta.json")?).map_err(|e| format!("meta.json: {e}"))?;
-        let blob = read("weights.f16.bin")?;
-        let raw = |name: &str| -> Result<(Vec<usize>, &[u8]), String> {
+        let meta_path = dir.join("meta.json");
+        let meta_bytes = std::fs::read(&meta_path).map_err(|e| format!("{}: {e}", meta_path.display()))?;
+        let meta: Value = serde_json::from_slice(&meta_bytes).map_err(|e| format!("meta.json: {e}"))?;
+        let weights_path = dir.join("weights.f16.bin");
+        #[cfg(unix)]
+        let weights_mmap = mmap_file::ReadOnlyMmap::open(&weights_path)?;
+        #[cfg(not(unix))]
+        let weights_buf = std::fs::read(&weights_path).map_err(|e| format!("{}: {e}", weights_path.display()))?;
+        #[cfg(unix)]
+        let blob = weights_mmap.as_bytes();
+        #[cfg(not(unix))]
+        let blob = weights_buf.as_slice();
+        let meta_entry = |name: &str| -> Result<(Vec<usize>, usize, usize), String> {
             let t = meta["tensors"]
                 .as_array()
                 .and_then(|ts| ts.iter().find(|t| t["name"] == name))
@@ -166,19 +250,26 @@ impl Sense {
             let shape: Vec<usize> =
                 t["shape"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|x| x as usize).collect();
             let (off, n) = (t["offset"].as_u64().unwrap_or(0) as usize, t["nbytes"].as_u64().unwrap_or(0) as usize);
-            let bytes = blob.get(off..off + n).ok_or(format!("weights.f16.bin: {name} out of range"))?;
+            let end = off.checked_add(n).ok_or_else(|| format!("weights.f16.bin: {name} offset overflow"))?;
+            if end > blob.len() {
+                return Err(format!("weights.f16.bin: {name} out of range"));
+            }
             if shape.iter().product::<usize>() * 2 != n {
                 return Err(format!("meta.json: {name} shape does not match its bytes"));
             }
-            Ok((shape, bytes))
+            Ok((shape, off, n))
         };
         let tensor = |name: &str| -> Result<(Vec<usize>, Vec<f32>), String> {
-            let (shape, bytes) = raw(name)?;
+            let (shape, off, n) = meta_entry(name)?;
+            let bytes = &blob[off..off + n];
             Ok((shape, bytes.as_chunks::<2>().0.iter().map(|c| f16_to_f32(*c)).collect()))
         };
         let classes: Vec<String> =
             meta["classes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-        let (es, emb) = raw("emb.weight").map(|(s, b)| (s, b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<u16>>()))?;
+        let (es, emb_off, emb_len) = meta_entry("emb.weight")?;
+        if emb_off % 2 != 0 {
+            return Err("weights.f16.bin: emb.weight is not 2-byte aligned".into());
+        }
         let wide = (0..=u16::MAX).map(|h| f16_to_f32(h.to_le_bytes())).collect();
         let (hs, hid_w) = tensor("hid.weight")?;
         let (_, hid_b) = tensor("hid.bias")?;
@@ -197,28 +288,67 @@ impl Sense {
                 }
             })
             .collect();
-        Ok(Sense { classes, buckets: buckets as u32, dim, hidden, emb, wide, hid_w, hid_b, cls_w, cls_b, name_span })
+        Ok(Sense {
+            classes,
+            buckets: buckets as u32,
+            dim,
+            hidden,
+            #[cfg(unix)]
+            weights_mmap,
+            #[cfg(not(unix))]
+            weights_buf,
+            emb_off,
+            emb_len,
+            wide,
+            hid_w,
+            hid_b,
+            cls_w,
+            cls_b,
+            name_span,
+        })
     }
 
     fn bucket(&self, field: &str, gram: &str) -> usize {
         (fnv1a(field, gram) % self.buckets) as usize
     }
 
-    fn name_feats(&self, name: &str) -> Vec<usize> {
-        let s: Vec<char> = format!("<{}>", casefold(name)).chars().collect();
+    fn name_feats_into(&self, name: &str, folded: &mut String, chars: &mut Vec<char>, out: &mut Vec<usize>) {
+        folded.clear();
+        folded.push('<');
+        for c in name.chars() {
+            match c {
+                'ß' => folded.push_str("ss"),
+                'ς' => folded.push('σ'),
+                _ => {
+                    for lc in c.to_lowercase() {
+                        match lc {
+                            'ß' => folded.push_str("ss"),
+                            'ς' => folded.push('σ'),
+                            other => folded.push(other),
+                        }
+                    }
+                }
+            }
+        }
+        folded.push('>');
+        chars.clear();
+        chars.extend(folded.chars());
+        out.clear();
         let field = fnv_bytes(0x811C_9DC5, *b"n|");
         let mut utf8 = [0u8; 4];
-        let mut out: Vec<usize> = (3..=5)
-            .flat_map(|n| s.windows(n))
-            .map(|w| {
+        for n in 3..=5 {
+            for w in chars.windows(n) {
                 let h = w.iter().fold(field, |h, c| fnv_bytes(h, c.encode_utf8(&mut utf8).bytes()));
-                (h % self.buckets) as usize
-            })
-            .chain(words(name).iter().map(|w| self.bucket("n", &format!("w:{w}"))))
-            .collect();
+                out.push((h % self.buckets) as usize);
+            }
+        }
+        let inner = &folded[1..folded.len() - 1];
+        for w in inner.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            let h = fnv_bytes(fnv_bytes(field, *b"w:"), w.bytes());
+            out.push((h % self.buckets) as usize);
+        }
         out.sort_unstable();
         out.dedup();
-        out
     }
 
     /// Plugin-name words plus the 64 most frequent words of its parameter
@@ -254,9 +384,17 @@ impl Sense {
 
     fn mean(&self, ids: &[usize], out: &mut [f32]) {
         out.iter_mut().for_each(|x| *x = 0.0);
+        #[cfg(unix)]
+        let emb = &self.weights_mmap.as_bytes()[self.emb_off..self.emb_off + self.emb_len];
+        #[cfg(not(unix))]
+        let emb = &self.weights_buf[self.emb_off..self.emb_off + self.emb_len];
+        let row_bytes = self.dim * 2;
         for &i in ids {
-            let row = &self.emb[i * self.dim..(i + 1) * self.dim];
-            out.iter_mut().zip(row).for_each(|(o, r)| *o += self.wide[usize::from(*r)]);
+            let start = i * row_bytes;
+            let row = &emb[start..start + row_bytes];
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+                *o += self.wide[usize::from(u16::from_le_bytes(*c))];
+            }
         }
         if !ids.is_empty() {
             let n = ids.len() as f32;
@@ -278,10 +416,12 @@ impl Sense {
             })
             .collect();
         let (mut z, mut h) = (vec![0.0f32; d], vec![0.0f32; self.hidden]);
+        let (mut folded, mut chars, mut feats) = (String::new(), Vec::new(), Vec::new());
         names
             .iter()
             .map(|n| {
-                self.mean(&self.name_feats(n), &mut z);
+                self.name_feats_into(n, &mut folded, &mut chars, &mut feats);
+                self.mean(&feats, &mut z);
                 for (j, hj) in h.iter_mut().enumerate() {
                     // adding the skipped zero products would not change the sum
                     let (lo, hi) = self.name_span[j];
@@ -301,27 +441,103 @@ impl Sense {
     }
 }
 
+/// Compact arena for `known.tsv`: ~45 interned class strings, one contiguous
+/// UTF-8 buffer of casefolded parameter names, sorted `(offset, len, class_id)`
+/// entries per plugin (binary search, zero inner HashMaps).
+#[derive(Default)]
+struct KnownTable {
+    classes: Vec<String>,
+    buf: Vec<u8>,
+    entries: Vec<(u32, u16, u16)>,
+    plugins: HashMap<String, (u32, u32)>,
+}
+
+impl KnownTable {
+    fn from_tsv(text: &str) -> Self {
+        let mut class_ids: HashMap<String, u16> = HashMap::new();
+        let mut classes: Vec<String> = Vec::new();
+        let mut grouped: HashMap<String, Vec<(String, u16)>> = HashMap::new();
+        let mut cur = String::new();
+        for line in text.lines() {
+            if let Some((n, c)) = line.split_once('\t') {
+                let cid = *class_ids.entry(c.to_string()).or_insert_with(|| {
+                    let id = classes.len() as u16;
+                    classes.push(c.to_string());
+                    id
+                });
+                grouped.entry(cur.clone()).or_default().push((n.to_string(), cid));
+            } else if let Some(p) = line.strip_prefix('#') {
+                cur = p.to_string();
+            }
+        }
+        let mut buf = Vec::new();
+        let mut entries = Vec::new();
+        let mut plugins = HashMap::with_capacity(grouped.len());
+        for (plugin, mut items) in grouped {
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            // Keep last value for any duplicate name, matching HashMap::insert.
+            items.dedup_by(|later, earlier| {
+                if later.0 == earlier.0 {
+                    earlier.1 = later.1;
+                    true
+                } else {
+                    false
+                }
+            });
+            let start = entries.len() as u32;
+            for (name, cid) in items {
+                let bytes = name.as_bytes();
+                let Ok(len) = u16::try_from(bytes.len()) else { continue };
+                let Ok(off) = u32::try_from(buf.len()) else { continue };
+                buf.extend_from_slice(bytes);
+                entries.push((off, len, cid));
+            }
+            let end = entries.len() as u32;
+            plugins.insert(plugin, (start, end));
+        }
+        buf.shrink_to_fit();
+        entries.shrink_to_fit();
+        classes.shrink_to_fit();
+        KnownTable { classes, buf, entries, plugins }
+    }
+
+    fn get(&self, plugin: &str, param: &str) -> Option<&str> {
+        let &(start, end) = self.plugins.get(plugin)?;
+        let slice = &self.entries[start as usize..end as usize];
+        let target = param.as_bytes();
+        let idx = slice
+            .binary_search_by(|&(off, len, _)| {
+                let s = &self.buf[off as usize..off as usize + len as usize];
+                s.cmp(target)
+            })
+            .ok()?;
+        let cid = slice[idx].2 as usize;
+        self.classes.get(cid).map(String::as_str)
+    }
+
+    #[cfg(test)]
+    fn plugin_len(&self, plugin: &str) -> usize {
+        self.plugins.get(plugin).map_or(0, |&(s, e)| (e - s) as usize)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.plugins.len()
+    }
+}
+
 /// known.tsv: a line "#<plugin>" without a tab starts a plugin, the
 /// "<param>\t<class>" lines after it are its labels. A parameter may start
 /// with '#' too (Kontakt's "#000"), so the tab decides, not the '#'.
-fn parse_known(text: &str) -> HashMap<String, HashMap<String, String>> {
-    let mut known: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut cur = String::new();
-    for line in text.lines() {
-        if let Some((n, c)) = line.split_once('\t') {
-            known.entry(cur.clone()).or_default().insert(n.to_string(), c.to_string());
-        } else if let Some(p) = line.strip_prefix('#') {
-            cur = p.to_string();
-        }
-    }
-    known
+fn parse_known(text: &str) -> KnownTable {
+    KnownTable::from_tsv(text)
 }
 
 /// Labels of the mapped plugins plus param-sense for the rest.
 #[derive(Default)]
 pub struct Classes {
-    /// casefold plugin name -> casefold parameter name -> class
-    known: HashMap<String, HashMap<String, String>>,
+    /// casefold plugin name -> compact sorted arena of param name -> class
+    known: KnownTable,
     sense: Option<Sense>,
 }
 
@@ -341,7 +557,7 @@ impl Classes {
             .map(|text| parse_known(&text))
             .unwrap_or_else(|e| {
                 notes.push(format!("known.tsv: {e}"));
-                HashMap::new()
+                KnownTable::default()
             });
         let sense = Sense::load(&dir.join("paramsense")).map_err(|e| notes.push(e)).ok();
         (Classes { known, sense }, notes)
@@ -349,21 +565,33 @@ impl Classes {
 
     /// Classes for `names` of `plugin`: `exported` (name -> class) first,
     /// then the labels of a mapped plugin of that name, then param-sense;
-    /// "" where neither exists.
+    /// "" where neither exists. Prefixes `"ableton:"` and `"logic:"` match
+    /// stock entries in `known.tsv` and are stripped before ParamSense runs.
     pub fn of(&self, plugin: &str, names: &[String], exported: &HashMap<String, String>) -> (Vec<String>, Sources) {
-        let known = self.known.get(&casefold(plugin.trim()));
+        let key = casefold(plugin.trim());
+        let sense_name = plugin
+            .trim()
+            .strip_prefix("ableton:")
+            .or_else(|| plugin.trim().strip_prefix("Ableton:"))
+            .or_else(|| plugin.trim().strip_prefix("logic:"))
+            .or_else(|| plugin.trim().strip_prefix("Logic:"))
+            .unwrap_or(plugin);
         let mut src = Sources::default();
         let mut out: Vec<Option<String>> = names
             .iter()
             .map(|n| {
-                let c = exported.get(n).or_else(|| known.and_then(|k| k.get(&casefold(n.trim())))).cloned();
+                let c = exported
+                    .get(n)
+                    .map(String::as_str)
+                    .or_else(|| self.known.get(&key, &casefold(n.trim())))
+                    .map(str::to_string);
                 src.labelled += usize::from(c.is_some());
                 c
             })
             .collect();
         if out.iter().any(Option::is_none) {
             if let Some(s) = &self.sense {
-                let sensed = s.classify(plugin, names);
+                let sensed = s.classify(sense_name, names);
                 for (o, c) in out.iter_mut().zip(sensed) {
                     if o.is_none() {
                         *o = Some(c);
@@ -437,7 +665,7 @@ mod tests {
         let names: Vec<String> = ["#000", "#511"].map(String::from).to_vec();
         let (cls, src) = c.of("Kontakt 7", &names, &HashMap::new());
         assert_eq!((cls[0].as_str(), src.labelled), ("macro", 2));
-        assert!(!c.known.keys().any(|p| p.contains('\t')));
+        assert!(!c.known.plugins.keys().any(|p| p.contains('\t')));
         let names: Vec<String> = (0..2600).map(|i| format!("Osc {} Cutoff Freq", i % 40)).collect();
         let t0 = std::time::Instant::now();
         let (cls, src) = c.of("Totally Unknown Synth", &names, &HashMap::new());
@@ -449,21 +677,35 @@ mod tests {
     #[test]
     fn hash_named_parameters_are_no_plugins() {
         let known = parse_known("#kontakt 8\n#000\tmacro\n#001\tmacro\n#quanta 2\n# grains\tother\nbypass\tctl.switch\n");
-        assert_eq!(known.len(), 2, "{known:?}");
-        assert_eq!(known["kontakt 8"].len(), 2);
-        assert_eq!(known["kontakt 8"]["#001"], "macro");
-        assert_eq!(known["quanta 2"]["# grains"], "other");
-        assert_eq!(known["quanta 2"]["bypass"], "ctl.switch");
+        assert_eq!(known.len(), 2);
+        assert_eq!(known.plugin_len("kontakt 8"), 2);
+        assert_eq!(known.get("kontakt 8", "#001"), Some("macro"));
+        assert_eq!(known.get("quanta 2", "# grains"), Some("other"));
+        assert_eq!(known.get("quanta 2", "bypass"), Some("ctl.switch"));
     }
 
     #[test]
     fn known_labels_win_and_the_rest_is_sensed() {
-        let mut known = HashMap::new();
-        known.insert("serum 2".to_string(), HashMap::from([("filter 1 freq".to_string(), "filter.cutoff".to_string())]));
+        let known = parse_known("#serum 2\nfilter 1 freq\tfilter.cutoff\n");
         let c = Classes { known, sense: None };
         let names = vec!["Filter 1 Freq".to_string(), "Mystery".to_string()];
         let (cls, src) = c.of("Serum 2", &names, &HashMap::new());
         assert_eq!(cls, ["filter.cutoff", ""]);
         assert_eq!(src, Sources { labelled: 1, sensed: 0 });
+    }
+
+    #[test]
+    fn ableton_and_logic_stock_prefixes_hit_known_tsv() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (c, notes) = Classes::load(&root.join("../assistant/completion"));
+        assert!(notes.is_empty(), "{notes:?}");
+        let (cls, src) = c.of("ableton:AutoFilter2", &["Frequency".to_string()], &HashMap::new());
+        assert_eq!((cls[0].as_str(), src.labelled, src.sensed), ("filter.cutoff", 1, 0));
+        let (cls, src) = c.of("logic:Channel EQ", &["Analyzer".to_string()], &HashMap::new());
+        assert_eq!((cls[0].as_str(), src.labelled, src.sensed), ("ctl.switch", 1, 0));
+        // Unlabelled param falls back cleanly to ParamSense
+        let (cls, src) = c.of("ableton:AutoFilter2", &["Custom Cutoff Freq".to_string()], &HashMap::new());
+        assert_eq!((src.labelled, src.sensed), (0, 1));
+        assert!(!cls[0].is_empty());
     }
 }

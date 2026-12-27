@@ -1,19 +1,19 @@
 //! Mapping assistant entry: one process-wide worker thread loads the frame
-//! parser when the sentence field is used (warm(), about 0.3 s, well before
+//! parser when the sentence field is used (warm(), about 50 ms, well before
 //! a sentence is typed) and parses submitted sentences; the chips of the
 //! sentence field are enforced on the frame as pinned spans
 //! (synthexis_parser::pin), the resolver binds the targets to the picked
 //! plugin's parameters (synthexis_parser::resolve), and one line per route
 //! ("left hand openness -> Topos / Drive") goes back to the field and to
 //! the log; the field turns the routes into pending routes (sentence.rs).
-//! Unused for IDLE, the parser (about 350 MB) is dropped; a sentence sent
-//! while it loads waits for it.
+//! Unused for IDLE, the parser (about 51 MB dirty, mmap-backed) is dropped;
+//! a sentence sent while it loads waits for it.
 //!
 //! Model dir: $SYNTHEXIS_PARSER_DIR, else
 //! ~/Library/Application Support/synthexis/parser, laid out as
 //! tools/mapping/export_runtime.py writes it. Runs: $SYNTHEXIS_PARSER_RUNS,
-//! default the v11 four-seed ensemble, Q8_0 encoders and the conv,pronoun
-//! rules as its parser.json says (Noa's pick, 2026-11-02). Headless check:
+//! default the v13 three-seed ensemble, Q8_0 encoders and
+//! conv,pronoun,dedup,nopatval rules as its parser.json says. Headless check:
 //! SYNTHEXIS_PARSE="sentence" parses that sentence once loaded.
 
 use std::collections::HashMap;
@@ -29,7 +29,9 @@ use synthexis_parser::{pin_spans, Item, Options, Parser, Pin};
 
 use crate::log::log;
 
-const DEFAULT_RUNS: &str = "p-v11-s0,p-v11-s1,p-v11-s2,p-v11-s3";
+const DEFAULT_RUNS: &str = "p-v13-s0,p-v13-s1,p-v13-s2";
+const V12_RUNS: &str = "p-v12-s0,p-v12-s1,p-v12-s2";
+const V11_RUNS: &str = "p-v11-s0,p-v11-s1,p-v11-s2,p-v11-s3";
 
 /// Unused this long, the parser is dropped (probes/plugin-settings, 5).
 const IDLE: Duration = Duration::from_secs(180);
@@ -119,7 +121,17 @@ fn model_dir() -> PathBuf {
 /// The parser the worker uses (also the load-time probe's parser part).
 pub fn load() -> Option<Parser> {
     let dir = model_dir();
-    let runs = std::env::var("SYNTHEXIS_PARSER_RUNS").unwrap_or_else(|_| DEFAULT_RUNS.into());
+    let runs = std::env::var("SYNTHEXIS_PARSER_RUNS").unwrap_or_else(|_| {
+        if dir.join("p-v13-s0").exists() {
+            DEFAULT_RUNS.into()
+        } else if dir.join("p-v12-s0").exists() {
+            V12_RUNS.into()
+        } else if dir.join("p-v11-s0").exists() {
+            V11_RUNS.into()
+        } else {
+            DEFAULT_RUNS.into()
+        }
+    });
     let names: Vec<&str> = runs.split(',').map(str::trim).collect();
     let t0 = Instant::now();
     match Parser::load(&dir, &names, &Options::default()) {

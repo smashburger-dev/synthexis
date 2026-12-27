@@ -25,6 +25,8 @@ use std::path::PathBuf;
 use synthexis_parser::{Options, Parser};
 
 const V11: [&str; 4] = ["p-v11-s0", "p-v11-s1", "p-v11-s2", "p-v11-s3"];
+const V12: [&str; 3] = ["p-v12-s0", "p-v12-s1", "p-v12-s2"];
+const V13: [&str; 3] = ["p-v13-s0", "p-v13-s1", "p-v13-s2"];
 
 fn runtime_dir() -> PathBuf {
     std::env::var_os("SYNTHEXIS_PARSER_DIR").map_or_else(
@@ -33,13 +35,11 @@ fn runtime_dir() -> PathBuf {
     )
 }
 
-#[test]
-#[ignore = "needs the exported parser runs (data/mapping/runtime)"]
-fn v11_q8_ensemble_matches_python() {
-    let parser = Parser::load(&runtime_dir(), &V11, &Options::default()).expect("load exported runs");
+fn check_fixture(runs: &[&str], fixture: &str) {
+    let parser = Parser::load(&runtime_dir(), runs, &Options::default()).expect("load exported runs");
     let (mut n, mut same, mut worst) = (0, 0, 0.0f64);
     let mut diffs = Vec::new();
-    for line in include_str!("fixtures/dev200-v11-q8-s0123.jsonl").lines() {
+    for line in fixture.lines() {
         let row: serde_json::Value = serde_json::from_str(line).unwrap();
         let text = row["text"].as_str().unwrap();
         let want: Vec<String> = serde_json::from_value(row["frame"].clone()).unwrap();
@@ -53,12 +53,30 @@ fn v11_q8_ensemble_matches_python() {
             diffs.push(format!("{text}\n  py: {}\n  rs: {}", want.join(" "), got.frame().join(" ")));
         }
     }
-    eprintln!("{same}/{n} frames equal, max |conf diff| {worst:.4}");
+    eprintln!("{runs:?}: {same}/{n} frames equal, max |conf diff| {worst:.4}");
     assert_eq!(n, 200);
     assert!(diffs.is_empty(), "frames differ:\n{}", diffs.join("\n"));
     // torch decodes in padded batches, the runtime one sentence at a time;
     // on all 805 dev rows the confidences differ by at most 0.003
     assert!(worst <= 0.005, "confidence differs by {worst}");
+}
+
+#[test]
+#[ignore = "needs the exported parser runs (data/mapping/runtime)"]
+fn v11_q8_ensemble_matches_python() {
+    check_fixture(&V11, include_str!("fixtures/dev200-v11-q8-s0123.jsonl"));
+}
+
+#[test]
+#[ignore = "needs the exported parser runs (data/mapping/runtime)"]
+fn v12_q8_ensemble_matches_python() {
+    check_fixture(&V12, include_str!("fixtures/dev200-v12-q8-s012.jsonl"));
+}
+
+#[test]
+#[ignore = "needs the exported parser runs (data/mapping/runtime)"]
+fn v13_q8_ensemble_matches_python() {
+    check_fixture(&V13, include_str!("fixtures/dev200-v13-q8-s012.jsonl"));
 }
 
 #[test]

@@ -22,6 +22,9 @@ pub struct Settings {
     pub lang: Lang,
     /// Suggestions in the sentence field.
     pub completion: bool,
+    /// Active DAW host preference (Auto detects FL Studio, Ableton Live,
+    /// or Logic Pro from the hosting process).
+    pub host: crate::host::HostPref,
     /// Per hand (L, R) and finger (thumb..pinky) the value between this
     /// person's folded and extended finger (calib.rs); None: 0.5.
     pub fingers: Option<[[f32; 5]; 2]>,
@@ -32,7 +35,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { lang: Lang::En, completion: true, fingers: None, face: FaceOverlay::default() }
+        Self { lang: Lang::En, completion: true, host: crate::host::HostPref::Auto, fingers: None, face: FaceOverlay::default() }
     }
 }
 
@@ -135,6 +138,7 @@ fn read(path: &Path) -> (Settings, Option<String>) {
     };
     let lang = v.get("lang").and_then(Value::as_str).and_then(Lang::from_code);
     let completion = v.get("completion").and_then(Value::as_bool);
+    let host = v.get("host").and_then(Value::as_str).and_then(crate::host::HostPref::from_code);
     let side = |k: &str| -> Option<[f32; 5]> {
         let a = v.get("finger_thresholds")?.get(k)?.as_array()?;
         let f: Vec<f32> = a.iter().filter_map(Value::as_f64).map(|x| (x as f32).clamp(0.05, 0.95)).collect();
@@ -142,7 +146,7 @@ fn read(path: &Path) -> (Settings, Option<String>) {
     };
     let fingers = side("L").zip(side("R")).map(|(l, r)| [l, r]);
     let face = FaceOverlay::read(v.get("face_overlay"));
-    let s = Settings { lang: lang.unwrap_or(d.lang), completion: completion.unwrap_or(d.completion), fingers, face };
+    let s = Settings { lang: lang.unwrap_or(d.lang), completion: completion.unwrap_or(d.completion), host: host.unwrap_or(d.host), fingers, face };
     let note = (lang.is_none() && v.get("lang").is_some()).then(|| format!("unknown language {}", v["lang"]));
     (s, note)
 }
@@ -155,6 +159,7 @@ fn write(path: &Path, s: &Settings) -> Result<(), String> {
         .unwrap_or_default();
     obj.insert("lang".into(), json!(s.lang.code()));
     obj.insert("completion".into(), json!(s.completion));
+    obj.insert("host".into(), json!(s.host.code()));
     obj.insert("face_overlay".into(), s.face.json());
     match s.fingers {
         Some([l, r]) => {
@@ -195,10 +200,11 @@ mod tests {
         let s = Store::open(p.clone());
         s.update(|x| x.lang = Lang::De);
         s.update(|x| x.completion = false);
+        s.update(|x| x.host = crate::host::HostPref::Logic);
         s.update(|x| x.fingers = Some([[0.4, 0.5, 0.55, 0.5, 0.45], [0.5; 5]]));
         s.update(|x| x.face = FaceOverlay { eyes: false, values: false, ..FaceOverlay::default() });
         let face = FaceOverlay { head: true, eyes: false, mouth: true, values: false };
-        assert_eq!(Store::open(p.clone()).get(), Settings { lang: Lang::De, completion: false, fingers: Some([[0.4, 0.5, 0.55, 0.5, 0.45], [0.5; 5]]), face });
+        assert_eq!(Store::open(p.clone()).get(), Settings { lang: Lang::De, completion: false, host: crate::host::HostPref::Logic, fingers: Some([[0.4, 0.5, 0.55, 0.5, 0.45], [0.5; 5]]), face });
         assert!(!p.with_extension("json.tmp").exists());
     }
 
@@ -207,9 +213,9 @@ mod tests {
         let d = dir("broken");
         std::fs::create_dir_all(&d)?;
         let p = d.join("settings.json");
-        std::fs::write(&p, "{\"lang\": \"fr\", \"completion\": false}")?;
+        std::fs::write(&p, "{\"lang\": \"fr\", \"completion\": false, \"host\": \"invalid\"}")?;
         let (s, note) = read(&p);
-        assert_eq!(s, Settings { lang: Lang::En, completion: false, fingers: None, face: FaceOverlay::default() });
+        assert_eq!(s, Settings { lang: Lang::En, completion: false, host: crate::host::HostPref::Auto, fingers: None, face: FaceOverlay::default() });
         assert!(note.is_some_and(|n| n.contains("fr")));
         std::fs::write(&p, "{not json")?;
         assert_eq!(read(&p).0, Settings::default());

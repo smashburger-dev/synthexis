@@ -4,6 +4,9 @@ use nih_plug::nih_export_standalone;
 use synthexis::Synthexis;
 
 fn main() {
+    if std::env::args().any(|a| a == "--camera-relay") {
+        std::process::exit(synthexis::camera_relay_main());
+    }
     if let Ok(n) = std::env::var("SYNTHEXIS_MEMPROBE") {
         std::process::exit(synthexis::mem_probe(n.parse().unwrap_or(1)));
     }

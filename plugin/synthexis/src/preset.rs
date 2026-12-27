@@ -421,7 +421,7 @@ fn relocate(id: &str, targets: &[fl::Target]) -> Option<fl::Key> {
     let named: Vec<&fl::Target> = targets.iter().filter(|t| t.key.plugin == old.plugin).collect();
     let track = match old.at {
         fl::At::Fx { track, .. } => Some(track),
-        fl::At::Gen { .. } => None,
+        fl::At::Gen { .. } | fl::At::Logic { .. } => None,
     };
     let here: Vec<&fl::Target> = named.iter().copied().filter(|t| Some(t.track) == track).collect();
     match (here.as_slice(), named.as_slice()) {

@@ -79,12 +79,13 @@ impl Names {
         let track = match key.at {
             fl::At::Fx { track, .. } => Some(track),
             fl::At::Gen { .. } => self.inv.iter().find(|x| x.key == *key).map(|x| x.track).filter(|t| *t > 0),
+            fl::At::Logic { .. } => return key.plugin.clone(),
         };
         let place = match (track, key.at) {
             (Some(0), _) => "Master".to_string(),
             (Some(n), _) => fill(t.place_track, &[&n]),
             (None, fl::At::Gen { ch }) => fill(t.place_ch, &[&(ch + 1)]),
-            (None, fl::At::Fx { .. }) => String::new(),
+            (None, fl::At::Fx { .. } | fl::At::Logic { .. }) => String::new(),
         };
         format!("{} ({place})", key.plugin)
     }

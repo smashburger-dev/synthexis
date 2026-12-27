@@ -22,6 +22,14 @@ if pgrep -f "Logic Pro.app/Contents/MacOS/Logic Pro" >/dev/null \
     exit 1
 fi
 
+# The same for Ableton Live and the VST3.
+if pgrep -f "Ableton Live.*/Contents/MacOS/Live" >/dev/null \
+    && [ "$INSTALLED" = 1 ]; then
+    echo "Ableton Live is running and synthexis is already installed — refusing."
+    echo "Quit Live, then re-run: $0"
+    exit 1
+fi
+
 # Building from source needs Apple's Command Line Tools (clang and the
 # linker Rust uses) and Rust (cargo). A missing one is offered through its
 # official installer and installed only after a yes.
@@ -86,6 +94,13 @@ cp -R "$BUNDLED"/synthexis.component "$HOME/Library/Audio/Plug-Ins/Components/"
 killall -9 AudioComponentRegistrar 2>/dev/null || true
 echo "installed synthexis.component (auval -v aumu sgnl Snxs)"
 
+# Standalone camera relay app for Logic Pro (xtask/src/app_bundle.rs).
+APP="$HOME/Library/Application Support/synthexis"
+mkdir -p "$APP"
+rm -rf "$APP/synthexis.app"
+cp -R "$BUNDLED"/synthexis.app "$APP/"
+echo "installed synthexis.app -> $APP/synthexis.app"
+
 # FL device script. With it in place FL sets up the plugin's "synthexis"
 # MIDI ports itself (fl/device_synthexis_bridge.py, header). FL reads the
 # folder only at start, and a port name it once saw without a matching
@@ -101,6 +116,22 @@ if [ -d "$FL_HW" ]; then
     fi
 else
     echo "no FL Studio settings folder at $FL_HW: FL device script not installed (plugin/README.md)"
+fi
+
+# Ableton Live 12 Remote Script.
+if [ -d "$HOME/Music/Ableton" ] || ls -d "/Applications/Ableton Live"* >/dev/null 2>&1; then
+    LIVE_RS="$HOME/Music/Ableton/User Library/Remote Scripts/synthexis_bridge"
+    mkdir -p "$LIVE_RS"
+    cp live/synthexis_bridge/__init__.py live/synthexis_bridge/bridge.py "$LIVE_RS/"
+    echo "installed the Ableton Live Remote Script -> $LIVE_RS"
+fi
+
+# Logic Pro MIDI Device Script.
+if [ -d "/Applications/Logic Pro.app" ]; then
+    LOGIC_DS="$HOME/Library/Application Support/MIDI Device Scripts/synthexis/synthexis.device"
+    mkdir -p "$LOGIC_DS"
+    cp logic/synthexis.device/config.lua "$LOGIC_DS/"
+    echo "installed the Logic Pro MIDI Device Script -> $LOGIC_DS"
 fi
 
 # Perception students: data/models (train-students' working copies, a dev

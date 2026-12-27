@@ -65,11 +65,12 @@ const SELF_NAME: &str = "synthexis";
 /// Where a plugin sits in the project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum At {
-    /// Mixer track (0 = Master) and effect slot (0..9).
+    /// Mixer track (0 = Master, 1000+ = Ableton return track) and effect slot (0..).
     Fx { track: u32, slot: u32 },
-    /// Channel rack generator, by FL's global channel index (the rack's
-    /// group filter changes no index).
+    /// Channel rack generator (FL) or track instrument (Ableton), by index.
     Gen { ch: u32 },
+    /// Logic Pro catalog entry: group 0 = Instruments, 1 = Effects, 2 = Audio Units.
+    Logic { group: u32, slot: u32 },
 }
 
 /// One plugin instance: place plus plugin name, so a different plugin in
@@ -82,11 +83,13 @@ pub struct Key {
 
 impl Key {
     /// Stable text form, also the completion engine's plugin id:
-    /// "fx:<track>:<slot>:<plugin>" or "gen:<channel>:<plugin>".
+    /// "fx:<track>:<slot>:<plugin>", "gen:<channel>:<plugin>", or
+    /// "logic:<group>:<slot>:<plugin>".
     pub fn id(&self) -> String {
         match self.at {
             At::Fx { track, slot } => format!("fx:{track}:{slot}:{}", self.plugin),
             At::Gen { ch } => format!("gen:{ch}:{}", self.plugin),
+            At::Logic { group, slot } => format!("logic:{group}:{slot}:{}", self.plugin),
         }
     }
 
@@ -103,16 +106,24 @@ impl Key {
                 let rest: Vec<&str> = it.collect();
                 Some(Key { at: At::Gen { ch }, plugin: rest.join(":") })
             }
+            "logic" => {
+                let (group, slot) = (num(it.next())?, num(it.next())?);
+                Some(Key { at: At::Logic { group, slot }, plugin: it.next()?.to_string() })
+            }
             _ => None,
         }
     }
 
-    /// "Portal, Master slot 1", "Portal, Track 3 slot 0", "Serum 2, Channel 1".
+    /// "Portal, Master slot 1", "Portal, Track 3 slot 0", "Serum 2, Channel 1",
+    /// or "Alchemy, Logic Instrument".
     pub fn label(&self) -> String {
         match self.at {
             At::Fx { track: 0, slot } => format!("{}, Master slot {slot}", self.plugin),
             At::Fx { track, slot } => format!("{}, Track {track} slot {slot}", self.plugin),
             At::Gen { ch } => format!("{}, Channel {ch}", self.plugin),
+            At::Logic { group: 0, .. } => format!("{}, Logic Instrument", self.plugin),
+            At::Logic { group: 1, .. } => format!("{}, Logic Effect", self.plugin),
+            At::Logic { .. } => format!("{}, Audio Unit", self.plugin),
         }
     }
 }
@@ -127,16 +138,24 @@ pub struct Target {
 }
 
 impl Target {
-    /// Generators are sound sources, mixer slots effects.
+    /// Generators and Logic instruments are sound sources, mixer slots effects.
     pub fn is_sound(&self) -> bool {
-        matches!(self.key.at, At::Gen { .. })
+        matches!(self.key.at, At::Gen { .. } | At::Logic { group: 0, .. })
     }
 
     /// "Master", "Track 3", or "Track 3 · Drums" once the user renamed it.
     pub fn track_label(&self) -> String {
+        if let At::Logic { group, .. } = self.key.at {
+            return match group {
+                0 => "Logic Instruments".to_string(),
+                1 => "Logic Effects".to_string(),
+                _ => "Audio Units".to_string(),
+            };
+        }
         let name = self.track_name.trim();
         match self.track {
             0 => "Master".to_string(),
+            t if t >= 1000 && !name.is_empty() => name.to_string(),
             t if name.is_empty() || name == format!("Insert {t}") => format!("Track {t}"),
             t => format!("Track {t} · {name}"),
         }
@@ -175,6 +194,7 @@ fn is_placeholder(name: &str) -> bool {
 
 /// Link::Down reasons the window puts in words (sentence.rs).
 pub const NO_ANSWER: &str = "FL not answering";
+pub const NO_ANSWER_ABLETON: &str = "Ableton Live not answering";
 pub const OLD_SCRIPT: &str = "FL script speaks protocol ";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -212,14 +232,18 @@ pub type Params = Result<Vec<(u32, String)>, String>;
 #[derive(Default)]
 pub struct View {
     pub link: Link,
+    /// Active DAW mode of this bridge.
+    pub host: crate::host::Host,
     /// Plugins in the project, mixer slots first, synthexis left out.
     pub targets: Vec<Target>,
-    /// Channel rack channels in rack order, every group, synthexis left
-    /// out: where notes can go.
+    /// Optional label lookup names per target key (e.g. "ableton:AutoFilter2",
+    /// "logic:Alchemy") so stock plugins hit their prefixed known.tsv entries.
+    pub lookup: HashMap<Key, String>,
+    /// Channel rack channels (FL), MIDI tracks (Ableton), or MIDI Ch 1..16 (Logic).
     pub channels: Vec<ChannelRow>,
     /// The inventory arrived at least once since the link came up.
     pub loaded: bool,
-    /// Last plugin window focused in FL (never synthexis, kept when a
+    /// Last plugin window focused in the DAW (never synthexis, kept when a
     /// non-plugin window takes the focus).
     pub focus: Option<Key>,
     /// Parameter names (index, name) of the last wanted plugin.
@@ -234,6 +258,12 @@ pub struct Bridge {
     view: Mutex<View>,
     /// The source, once open, for notes; `up` mirrors Link::Up.
     source: Mutex<Option<Arc<VirtualSource>>>,
+    /// Extra CoreMIDI "synthexis notes" port used in Ableton and Logic modes.
+    note_port: Mutex<Option<Arc<crate::logic::MidiNotePort>>>,
+    /// Active Logic CC Learn state (when host == Logic).
+    logic: Mutex<Option<Arc<crate::logic::LogicState>>>,
+    /// Signals the worker loop to restart when the user changes Settings::host.
+    reconfigure: crossbeam_channel::Sender<()>,
     up: std::sync::atomic::AtomicBool,
     /// Notes on as the players sent them, (channel, pitch, velocity,
     /// owners), also while the link is down; `come_up` plays them again.
@@ -253,13 +283,25 @@ pub fn bridge() -> &'static Bridge {
     BRIDGE.get_or_init(|| {
         let (want, rx) = unbounded();
         let (writes, wrx) = unbounded();
+        let (reconfigure, rrx) = unbounded();
         if let Err(e) = std::thread::Builder::new()
-            .name("synthexis-fl".into())
-            .spawn(move || run(rx, wrx))
+            .name("synthexis-bridge".into())
+            .spawn(move || run(rx, wrx, rrx))
         {
-            log(&format!("fl: worker not started: {e}"));
+            log(&format!("bridge: worker not started: {e}"));
         }
-        Bridge { view: Mutex::new(View::default()), source: Mutex::new(None), up: Default::default(), held: Mutex::new(Vec::new()), want, names: Mutex::new(Vec::new()), writes }
+        Bridge {
+            view: Mutex::new(View::default()),
+            source: Mutex::new(None),
+            note_port: Mutex::new(None),
+            logic: Mutex::new(None),
+            reconfigure,
+            up: Default::default(),
+            held: Mutex::new(Vec::new()),
+            want,
+            names: Mutex::new(Vec::new()),
+            writes,
+        }
     })
 }
 
@@ -268,31 +310,86 @@ impl Bridge {
         self.view.lock()
     }
 
+    pub fn host(&self) -> crate::host::Host {
+        self.view.lock().host
+    }
+
+    /// Returns the label-table lookup name for `key` (e.g. "ableton:AutoFilter2",
+    /// "logic:Alchemy", or `key.plugin` for FL / third-party plugins).
+    pub fn lookup_name(&self, key: &Key) -> String {
+        self.view
+            .lock()
+            .lookup
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.plugin.clone())
+    }
+
+    /// Tells the bridge worker to re-read `host::active_host()` and switch
+    /// DAW mode if the user changed the setting.
+    pub fn reconfigure(&self) {
+        let _ = self.reconfigure.send(());
+    }
+
+    /// Starts MIDI Learn wiggle for `(key, index)` (Logic Pro mode only).
+    pub fn start_learn(&self, key: &Key, index: u32) {
+        if let Some(st) = self.logic.lock().clone() {
+            st.start_learn(key, index);
+        }
+    }
+
+    /// Stops any active MIDI Learn wiggle (Logic Pro mode only).
+    pub fn stop_learn(&self) {
+        if let Some(st) = self.logic.lock().clone() {
+            st.stop_learn();
+        }
+    }
+
+    /// Returns `(midi_channel_1based, cc, is_learning_now)` for `(key, index)`
+    /// when Logic Pro mode is active.
+    pub fn cc_info(&self, key: &Key, index: u32) -> Option<(u8, u8, bool)> {
+        self.logic.lock().as_ref().map(|st| st.cc_info(key, index))
+    }
+
+    pub(crate) fn set_note_port(&self, port: Option<Arc<crate::logic::MidiNotePort>>) {
+        *self.note_port.lock() = port;
+    }
+
+    pub(crate) fn set_logic_state(&self, st: Option<Arc<crate::logic::LogicState>>) {
+        *self.logic.lock() = st;
+    }
+
     /// Loads the parameter names of `key` into `View::params`.
     pub fn want(&self, key: &Key) {
         let _ = self.want.send(key.clone());
     }
 
-    /// Sets parameter `index` of `key` to `v` (0..1) through the FL script;
-    /// FL records it as automation while it records.
+    /// Sets parameter `index` of `key` to `v` (0..1) through the active bridge.
     pub fn write(&self, key: &Key, index: u32, v: f32) {
         let _ = self.writes.send((key.clone(), index, v));
     }
 
-    /// Plays notes (FL channel, pitch, velocity; 0 = off) through the
-    /// script. Called by the MIDI players of every instance. A note on that
-    /// another instance holds re-strikes it (off, then on); an off goes out
-    /// only with the note's last owner, so two instances on one note never
-    /// cut each other or leave it hanging. While the link is down the ons
-    /// stay here, and `come_up` plays them once it is up; offs still go
-    /// out, in case FL hears them.
+    /// Plays notes (channel, pitch, velocity; 0 = off).
+    /// - FL Studio: SysEx to the FL device script (`channels.midiNoteOn`).
+    /// - Ableton Live / Logic Pro: CoreMIDI "synthexis notes" AND the native
+    ///   plugin MIDI output queue drained in `process()`.
     pub fn notes(&self, ev: &[(u32, u8, u8)]) {
-        self.notes_to(ev, |out| {
-            let Some(src) = self.source.lock().clone() else { return };
-            if let Err(e) = src.received(&PacketBuffer::new(0, &frame(&notes_msg(out)))) {
-                log(&format!("fl: notes not sent: {e}"));
-            }
-        });
+        let host = self.host();
+        if host == crate::host::Host::Fl {
+            self.notes_to(ev, |out| {
+                let Some(src) = self.source.lock().clone() else { return };
+                if let Err(e) = src.received(&PacketBuffer::new(0, &frame(&notes_msg(out)))) {
+                    log(&format!("fl: notes not sent: {e}"));
+                }
+            });
+        } else {
+            self.notes_to(ev, |out| {
+                if let Some(port) = self.note_port.lock().clone() {
+                    port.send_notes(out);
+                }
+                crate::midi::push_host_notes(out);
+            });
+        }
     }
 
     /// `notes` with the port as `send`.
@@ -356,8 +453,20 @@ impl Bridge {
     pub fn detached() -> &'static Bridge {
         let (want, rx) = unbounded();
         let (writes, wrx) = unbounded();
-        std::mem::forget((rx, wrx));
-        Box::leak(Box::new(Bridge { view: Mutex::new(View::default()), source: Mutex::new(None), up: Default::default(), held: Mutex::new(Vec::new()), want, names: Mutex::new(Vec::new()), writes }))
+        let (reconfigure, rrx) = unbounded();
+        std::mem::forget((rx, wrx, rrx));
+        Box::leak(Box::new(Bridge {
+            view: Mutex::new(View::default()),
+            source: Mutex::new(None),
+            note_port: Mutex::new(None),
+            logic: Mutex::new(None),
+            reconfigure,
+            up: Default::default(),
+            held: Mutex::new(Vec::new()),
+            want,
+            names: Mutex::new(Vec::new()),
+            writes,
+        }))
     }
 
     pub(crate) fn update(&self, f: impl FnOnce(&mut View)) {
@@ -518,22 +627,76 @@ fn open_ports(frames: Sender<Vec<u8>>) -> Result<Ports, String> {
     Ok(Ports { _client: client, source, _dest: dest })
 }
 
-fn run(want: Receiver<Key>, writes: Receiver<(Key, u32, f32)>) {
+fn run(want: Receiver<Key>, writes: Receiver<(Key, u32, f32)>, reconfigure: Receiver<()>) {
     let b = bridge();
+    loop {
+        let host = crate::host::active_host();
+        log(&format!("bridge: starting in {host:?} mode"));
+        b.set_note_port(None);
+        b.set_logic_state(None);
+        *b.source.lock() = None;
+        b.update(|v| {
+            v.host = host;
+            v.link = Link::Waiting;
+            v.targets.clear();
+            v.lookup.clear();
+            v.channels.clear();
+            v.loaded = false;
+            v.focus = None;
+            v.params = None;
+        });
+        let keep_going = match host {
+            crate::host::Host::Logic => crate::logic::run(b, &want, &writes, &reconfigure),
+            crate::host::Host::Fl | crate::host::Host::Ableton => run_script_bridge(b, host, &want, &writes, &reconfigure),
+        };
+        if !keep_going {
+            return;
+        }
+    }
+}
+
+fn run_script_bridge(
+    b: &'static Bridge,
+    host: crate::host::Host,
+    want: &Receiver<Key>,
+    writes: &Receiver<(Key, u32, f32)>,
+    reconfigure: &Receiver<()>,
+) -> bool {
+    // In Ableton mode open the dedicated CoreMIDI note port alongside the
+    // Remote Script SysEx ports so notes flow to any armed MIDI track.
+    let (_note_client, note_port) = if host == crate::host::Host::Ableton {
+        match crate::logic::MidiNotePort::open() {
+            Ok((c, p)) => {
+                let p = Arc::new(p);
+                b.set_note_port(Some(Arc::clone(&p)));
+                (Some(c), Some(p))
+            }
+            Err(e) => {
+                log(&format!("ableton: note port not opened: {e}"));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
     let (tx, frames) = unbounded();
     let ports = match open_ports(tx) {
         Ok(p) => p,
         Err(e) => {
-            log(&format!("fl: {e}"));
+            log(&format!("bridge: {e}"));
             b.update(|v| v.link = Link::Down(e));
-            return;
+            // Wait until the user switches DAW or exits.
+            return reconfigure.recv().is_ok();
         }
     };
-    log("fl: MIDI ports open");
+    log(&format!("bridge: MIDI ports open ({host:?})"));
     *b.source.lock() = Some(Arc::clone(&ports.source));
     let mut w = Worker {
         b,
+        host,
         ports,
+        note_port,
+        _note_client: _note_client,
         frames,
         opened: Instant::now(),
         next_id: 1,
@@ -552,17 +715,20 @@ fn run(want: Receiver<Key>, writes: Receiver<(Key, u32, f32)>) {
         }
         let wait = if b.view().link == Link::Up { KEEPALIVE } else { RETRY };
         select! {
+            recv(reconfigure) -> r => {
+                return r.is_ok();
+            },
             recv(w.frames) -> f => match f {
                 Ok(f) => w.on_frame(&f),
-                Err(_) => return,
+                Err(_) => return false,
             },
             recv(want) -> k => match k {
                 Ok(k) => w.load_params(k),
-                Err(_) => return,
+                Err(_) => return false,
             },
             recv(writes) -> m => match m {
-                Ok(first) => w.write(first, &writes),
-                Err(_) => return,
+                Ok(first) => w.write(first, writes),
+                Err(_) => return false,
             },
             default(wait.saturating_sub(last.elapsed())) => w.sync = true,
         }
@@ -574,7 +740,10 @@ fn run(want: Receiver<Key>, writes: Receiver<(Key, u32, f32)>) {
 
 struct Worker {
     b: &'static Bridge,
+    host: crate::host::Host,
     ports: Ports,
+    note_port: Option<Arc<crate::logic::MidiNotePort>>,
+    _note_client: Option<Client>,
     frames: Receiver<Vec<u8>>,
     opened: Instant,
     next_id: u64,
@@ -590,6 +759,9 @@ struct Worker {
 }
 
 impl Worker {
+    fn no_answer(&self) -> &'static str {
+        if self.host == crate::host::Host::Ableton { NO_ANSWER_ABLETON } else { NO_ANSWER }
+    }
     fn send(&self, v: &Value) {
         let bytes = frame(v);
         if let Err(e) = self.ports.source.received(&PacketBuffer::new(0, &bytes)) {
@@ -607,7 +779,7 @@ impl Worker {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let Ok(f) = self.frames.recv_timeout(left) else {
-                return Err(NO_ANSWER.into());
+                return Err(self.no_answer().into());
             };
             let Ok(v) = serde_json::from_slice::<Value>(&f) else { continue };
             if v.get("id").and_then(Value::as_u64) == Some(id) {
@@ -667,11 +839,51 @@ impl Worker {
     fn connect(&mut self) {
         match self.call(json!({"cmd": "ping"})) {
             Ok(r) if r.get("proto").and_then(Value::as_u64) == Some(PROTO) => {
+                if let Some(h) = r.get("host").and_then(Value::as_str) {
+                    let reported = match h {
+                        "ableton" => crate::host::Host::Ableton,
+                        _ => crate::host::Host::Fl,
+                    };
+                    if reported != self.host {
+                        self.host = reported;
+                        if reported == crate::host::Host::Ableton && self.note_port.is_none() {
+                            if let Ok((c, p)) = crate::logic::MidiNotePort::open() {
+                                let p = Arc::new(p);
+                                self.b.set_note_port(Some(Arc::clone(&p)));
+                                self._note_client = Some(c);
+                                self.note_port = Some(p);
+                            }
+                        }
+                        self.b.update(|v| v.host = reported);
+                    }
+                }
                 let hello = std::mem::take(&mut self.hello);
                 if self.b.view().link != Link::Up || hello {
-                    log("fl: script answered, protocol 5");
+                    log(&format!("bridge: {:?} script answered, protocol 5", self.host));
                     let b = self.b;
-                    b.come_up(|m| self.send(m));
+                    if self.host == crate::host::Host::Ableton {
+                        if let Some(port) = &self.note_port {
+                            port.all_notes_off();
+                        }
+                        b.come_up(|m| {
+                            if m.get("cmd").and_then(Value::as_str) == Some("notes") {
+                                if let Some(arr) = m.get("e").and_then(Value::as_array) {
+                                    let ev: Vec<(u32, u8, u8)> = arr
+                                        .iter()
+                                        .filter_map(|x| {
+                                            Some((x.get(0)?.as_u64()? as u32, x.get(1)?.as_u64()? as u8, x.get(2)?.as_u64()? as u8))
+                                        })
+                                        .collect();
+                                    if let Some(port) = &self.note_port {
+                                        port.send_notes(&ev);
+                                    }
+                                    crate::midi::push_host_notes(&ev);
+                                }
+                            }
+                        });
+                    } else {
+                        b.come_up(|m| self.send(m));
+                    }
                     self.flush();
                 }
                 if r.get("h").and_then(Value::as_i64) != self.hash {
@@ -689,7 +901,7 @@ impl Worker {
             )),
             Err(e) => {
                 let setting_up = self.b.view().link == Link::Waiting && self.opened.elapsed() < SETUP;
-                if !(setting_up && e == NO_ANSWER) {
+                if !(setting_up && (e == NO_ANSWER || e == NO_ANSWER_ABLETON)) {
                     self.down(e);
                 }
             }
@@ -710,13 +922,14 @@ impl Worker {
     fn load_inventory(&mut self) {
         for _ in 0..3 {
             match self.inventory_once() {
-                Ok(Some((h, targets, chans))) => {
+                Ok(Some((h, targets, lookup, chans))) => {
                     self.hash = Some(h);
                     self.cache.retain(|k, _| targets.iter().any(|t| t.key == *k));
                     self.b.update(|v| {
                         let at = v.focus.as_ref().map(|f| f.at);
                         v.focus = at.and_then(|at| targets.iter().find(|t| t.key.at == at).map(|t| t.key.clone()));
                         v.targets = targets;
+                        v.lookup = lookup;
                         v.channels = chans;
                         v.loaded = true;
                     });
@@ -729,8 +942,8 @@ impl Worker {
     }
 
     #[allow(clippy::type_complexity)]
-    fn inventory_once(&mut self) -> Result<Option<(i64, Vec<Target>, Vec<ChannelRow>)>, String> {
-        let (mut out, mut chans, mut start, mut hash) = (Vec::new(), Vec::new(), 0u64, None);
+    fn inventory_once(&mut self) -> Result<Option<(i64, Vec<Target>, HashMap<Key, String>, Vec<ChannelRow>)>, String> {
+        let (mut out, mut lookup, mut chans, mut start, mut hash) = (Vec::new(), HashMap::new(), Vec::new(), 0u64, None);
         loop {
             let r = self.call(json!({"cmd": "inv", "start": start, "budget": PAGE}))?;
             let h = r.get("h").and_then(Value::as_i64);
@@ -739,8 +952,11 @@ impl Worker {
             }
             hash = h;
             for row in r.get("rows").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(k) = parse_row(row) {
-                    out.push(k);
+                if let Some((t, lk)) = parse_row_with_lookup(row) {
+                    if let Some(name) = lk {
+                        lookup.insert(t.key.clone(), name);
+                    }
+                    out.push(t);
                 }
                 if let Some(c) = parse_channel(row) {
                     chans.push(c);
@@ -748,7 +964,7 @@ impl Worker {
             }
             match r.get("next").and_then(Value::as_u64) {
                 Some(n) => start = n,
-                None => return Ok(Some((hash.unwrap_or(0), out, chans))),
+                None => return Ok(Some((hash.unwrap_or(0), out, lookup, chans))),
             }
         }
     }
@@ -793,6 +1009,7 @@ impl Worker {
         let (index, slot) = match key.at {
             At::Fx { track, slot } => (i64::from(track), i64::from(slot)),
             At::Gen { ch } => (i64::from(ch), -1),
+            At::Logic { .. } => return Err("not a script bridge plugin".into()),
         };
         let t0 = Instant::now();
         let (mut out, mut start) = (Vec::new(), 0u64);
@@ -840,25 +1057,32 @@ fn rec_msg(k: &Key, i: u32, v: f32) -> Value {
     match k.at {
         At::Fx { track, slot } => msg["fx"] = json!([track, slot]),
         At::Gen { ch } => msg["ch"] = json!(ch),
+        At::Logic { .. } => {}
     }
     msg
 }
 
-/// ["fx", track, slot, plugin, user, track name] or
-/// ["gen", channel, plugin, user, channel name, target track, track name].
-fn parse_row(row: &Value) -> Option<Target> {
+/// ["fx", track, slot, plugin, user, track name, optional lookup] or
+/// ["gen", channel, plugin, user, channel name, target track, track name, optional lookup].
+fn parse_row_with_lookup(row: &Value) -> Option<(Target, Option<String>)> {
     let s = |i: usize| row.get(i).and_then(Value::as_str);
     let n = |i: usize| row.get(i).and_then(Value::as_u64).map(|x| x as u32);
-    let (key, track, name) = match s(0)? {
+    let (key, track, name, lookup) = match s(0)? {
         "fx" => {
             let track = n(1)?;
-            (Key { at: At::Fx { track, slot: n(2)? }, plugin: s(3)?.to_string() }, track, s(5))
+            (Key { at: At::Fx { track, slot: n(2)? }, plugin: s(3)?.to_string() }, track, s(5), s(6))
         }
-        "gen" => (Key { at: At::Gen { ch: n(1)? }, plugin: s(2)?.to_string() }, n(5).unwrap_or(0), s(6)),
+        "gen" => (Key { at: At::Gen { ch: n(1)? }, plugin: s(2)?.to_string() }, n(5).unwrap_or(0), s(6), s(7)),
         _ => return None,
     };
     let t = Target { key, track, track_name: name.unwrap_or("").to_string() };
-    (!t.key.plugin.is_empty() && !is_self(&t.key.plugin)).then_some(t)
+    let lk = lookup.filter(|x| !x.is_empty()).map(str::to_string);
+    (!t.key.plugin.is_empty() && !is_self(&t.key.plugin)).then_some((t, lk))
+}
+
+#[cfg(test)]
+fn parse_row(row: &Value) -> Option<Target> {
+    parse_row_with_lookup(row).map(|(t, _)| t)
 }
 
 /// A channel that plays notes: a "gen" row or a "ch" row (no plugin).

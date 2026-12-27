@@ -651,6 +651,30 @@ pub trait Out: Send + Sync {
     fn notes(&self, ev: &[(u32, u8, u8)]);
 }
 
+/// Lock-free host MIDI output queue drained inside `Synthexis::process()`
+/// (used in Logic Pro and Ableton Live modes alongside `"synthexis notes"`).
+fn host_note_queue() -> &'static (Sender<(u8, u8, u8)>, Receiver<(u8, u8, u8)>) {
+    static Q: OnceLock<(Sender<(u8, u8, u8)>, Receiver<(u8, u8, u8)>)> = OnceLock::new();
+    Q.get_or_init(|| bounded(512))
+}
+
+/// Enqueues `(channel, pitch, velocity)` notes (0 = off) for the audio
+/// thread's `context.send_event(...)`. Drops silently if full.
+pub fn push_host_notes(ev: &[(u32, u8, u8)]) {
+    let (tx, _) = host_note_queue();
+    for &(ch, pitch, vel) in ev {
+        let _ = tx.try_send(((ch & 0x0F) as u8, pitch & 0x7F, vel.min(127)));
+    }
+}
+
+/// Drains queued host MIDI notes on the audio thread without blocking or allocating.
+pub fn drain_host_notes(mut f: impl FnMut(u8, u8, u8)) {
+    let (_, rx) = host_note_queue();
+    while let Ok((ch, pitch, vel)) = rx.try_recv() {
+        f(ch, pitch, vel);
+    }
+}
+
 /// The FL bridge as the note output.
 pub struct Bridge;
 
@@ -832,6 +856,10 @@ impl Player {
 
     pub fn store(&self) -> Store {
         self.state.lock().store.clone()
+    }
+
+    pub fn key(&self) -> Key {
+        self.state.lock().store.key
     }
 
     /// Replaces parts and key (an edit in the window, a load); parts that

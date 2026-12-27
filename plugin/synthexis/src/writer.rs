@@ -175,7 +175,7 @@ impl Writer {
         let setup = self.pong.setup();
         let focused = focus.and_then(|k| match k.at {
             crate::fl::At::Gen { ch } => rows.iter().find(|r| r.index == ch),
-            crate::fl::At::Fx { .. } => None,
+            crate::fl::At::Fx { .. } | crate::fl::At::Logic { .. } => None,
         });
         let row = focused.or(rows.first());
         if let Some(row) = row.filter(|_| !setup.auto_channel.is_empty()) {

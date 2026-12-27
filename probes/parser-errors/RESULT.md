@@ -346,3 +346,19 @@ Rust runtime (`plugin/parser` release, `synthexis-parse --threads 1`, M1 Pro), a
 Modal: five student runs on L4 or A10G (Modal does not log which), 21 to 71 minutes of training each, about 4 GPU hours in all, 3 to 4.5 $ in credits; two earlier spawns failed at start because another session redeployed the shared app (`SYNTHEXIS_MODAL_APP` now gives a session its own deployment).
 
 Applied to v11 (session parser-v11, runs p-v11-s0 to s3, scored with the v11 `rules.py` at aeb198a on the nine dev sets of ds-v11c): `lean.py quant --runs p-v11-s0,p-v11-s1,p-v11-s2,p-v11-s3` writes `p-v11-s*-q8`; the Q8_0 ensemble scores 0.7761 with `conv,pronoun` against 0.7745 in f16, 4 x 69 MB.
+
+## 16. Parser v12: ds-v12c, masked label smoothing, R-Drop, mixed backbone (2026-12-27)
+
+Single-seed `ds-v11c` `route_edit`: `p-v12-s0` (`de-en-32k`, step 16000 raw, 77.3 min) **0.7578**, `p-v12-s1` (`de-en-32k`, step 16000 ema, 76.9 min) **0.7549**, `p-v12-s2` (`dapt1`, step 12000 ema, 58.8 min) **0.7575**, `p-v12-s3` (`dapt1`, step 4000 ema, 58.7 min) **0.7326**.
+
+4-seed Q8_0 ensemble (`conv,pronoun,dedup,nopatval`): `dev 0.8894`, `challenge 0.8504`, `dev_s2 0.8449`, `dev_s3 0.7380`, `dev_s4 0.8250`, `dev_s5 0.7756`, `dev_s6 0.6746`, `dev_s7 0.7283`, `dev_s8 0.6977` (**mean 0.7804**, vs v11 Q8_0 `0.7761`).
+
+Rust runtime (`SXQ8v2` read-only `mmap` + direct Accelerate `cblas_sgemm`): 200/200 exact parity vs Python on both `dev200-v11-q8-s0123.jsonl` and `dev200-v12-q8-s0123.jsonl` (`cargo test -p synthexis-parser --release -- --include-ignored`). Exact eval numbers in `probes/real-eval/RESULT.md`.
+
+Shipped 3-seed ensemble (`p-v12-s0,s1,s2`, dropping early-stopped `s3` which picked step 4,000): 9-dev-set mean **0.7792** (`dev 0.8907`, `challenge 0.8522`, `dev_s2 0.8457`, `dev_s3 0.7404`, `dev_s4 0.8238`, `dev_s5 0.7683`, `dev_s6 0.6703`, `dev_s7 0.7372`, `dev_s8 0.6841`), identical `75/102` eval and `49/51` calibration. Runtime turbo pass (aarch64 NEON Q8_0 dequant + f16 LUT, zero-copy `gelu_gate`, zero-alloc `Decoder::step` with `cblas_sgemv`): 200 dev sentences `threads=2` **36.3 ms median / 79.7 ms p95** (`enc_ms 24.7 / 44.7`, `dec_ms 11.4 / 36.2`, RSS 301 MB), `LOADPROBE` warm `all_ms 48-55 ms` / `parser_ms 45-52 ms`, `MEMPROBE` cycle 1 `with_parser_mb 50.9 MB` / `with_labels_mb 58.5 MB`. Local tarball `synthexis-parser-v12.tar.gz` 319 MB (SHA256 `e16662f41d35b8807adae2b8e7717f32a1974aa17cf87a556c30ea910f3ff098`). Parity: 200/200 on both `dev200-v11-q8-s0123.jsonl` and `dev200-v12-q8-s012.jsonl`.
+
+## 17. Parser v13: multi-split checkpoint selection & balanced `ds-v13c` (2026-12-27)
+
+Single-seed `ds-v11c` `route_edit` (selected by mean of `dev,dev_s5,dev_s6,dev_s7,dev_s8`): `p-v13-s0` (`de-en-32k`, step 14000 ema, 79.5 min) **0.7597**, `p-v13-s1` (`de-en-32k`, step 12000 ema, 78.0 min) **0.7617**, `p-v13-s2` (`dapt1`, step 10000 ema, 64.0 min) **0.7601**.
+
+3-seed Q8_0 ensemble (`conv,pronoun,dedup,nopatval`): **0.7818** 9-dev-set mean (`dev 0.8894`, `challenge 0.8577`, `dev_s2 0.8493`, `dev_s3 0.7524`, `dev_s4 0.8505`, `dev_s5 0.7659`, `dev_s6 0.6703`, `dev_s7 0.7283`, `dev_s8 0.6727`). Local tarball `synthexis-parser-v13.tar.gz` 319 MB (SHA256 `1b0041efd96a34e9ee19f847869a3bb42b0d955a092d9b0a02268adb8296fd57`).

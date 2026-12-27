@@ -387,10 +387,11 @@ impl PickNote {
     }
 }
 
-/// The link to FL in words; MIDI port errors stay technical.
-fn link_text(link: &Link, t: &Text) -> Option<String> {
+/// The link to FL or Ableton in words; MIDI port errors stay technical.
+fn link_text(link: &Link, host: crate::host::Host, t: &Text) -> Option<String> {
     match link {
-        Link::Waiting => Some(t.fl_waiting.to_string()),
+        Link::Waiting => Some(if host == crate::host::Host::Ableton { t.ableton_waiting.to_string() } else { t.fl_waiting.to_string() }),
+        Link::Down(e) if e == fl::NO_ANSWER_ABLETON => Some(t.ableton_no_answer.to_string()),
         Link::Down(e) if e == fl::NO_ANSWER => Some(t.fl_no_answer.to_string()),
         Link::Down(e) => Some(match e.strip_prefix(fl::OLD_SCRIPT) {
             Some(rest) => fill(t.fl_old_script, &[&rest.split(',').next().unwrap_or(rest)]),
@@ -600,8 +601,9 @@ fn classify_loop(
     b.on_names(tx);
     let mut exported: HashMap<String, HashMap<String, String>> = HashMap::new();
     for (key, names) in rx {
+        let lookup = b.lookup_name(&key);
         let ex = exported.entry(key.plugin.clone()).or_insert_with(|| exported_classes(plugins, &key.plugin));
-        let params = classify(&labels(), &key, names, ex);
+        let params = classify_with(&labels(), &key, &lookup, names, ex);
         if out.send((key, params)).is_err() {
             return;
         }
@@ -615,11 +617,21 @@ fn classify(
     names: Vec<(u32, String)>,
     exported: &HashMap<String, String>,
 ) -> Vec<Param> {
+    classify_with(labels, key, &key.plugin, names, exported)
+}
+
+fn classify_with(
+    labels: &sense::Classes,
+    key: &fl::Key,
+    lookup: &str,
+    names: Vec<(u32, String)>,
+    exported: &HashMap<String, String>,
+) -> Vec<Param> {
     let t0 = std::time::Instant::now();
     let list: Vec<String> = names.iter().map(|(_, n)| n.clone()).collect();
-    let (classes, src) = labels.of(&key.plugin, &list, exported);
+    let (classes, src) = labels.of(lookup, &list, exported);
     log(&format!(
-        "picker: classes for {}: {} labelled, {} by param-sense, {:.1} ms",
+        "picker: classes for {} ({lookup}): {} labelled, {} by param-sense, {:.1} ms",
         key.label(),
         src.labelled,
         src.sensed,
@@ -704,6 +716,20 @@ fn hint(s: &Suggestion, t: &Text) -> String {
             "xy" => t.xy_pad.into(),
             k => k.strip_prefix("midi.prop:").map_or_else(|| k.to_string(), |p| fill(t.midi_prop, &[&p])),
         },
+    }
+}
+
+/// Compact Logic Pro MIDI Learn / wiggle button next to a parameter route.
+pub(crate) fn learn_button(ui: &mut Ui, b: &fl::Bridge, plugin: &fl::Key, index: u32, t: &Text) {
+    let Some((ch, cc, learning)) = b.cc_info(plugin, index) else { return };
+    let label = if learning { fill(t.learning_btn, &[&cc]) } else { t.learn_btn.to_string() };
+    let hover = fill(t.learn_hover, &[&ch, &cc]);
+    if glass::quiet(ui, &label).on_hover_text(hover).clicked() {
+        if learning {
+            b.stop_learn();
+        } else {
+            b.start_learn(plugin, index);
+        }
     }
 }
 
@@ -1040,7 +1066,7 @@ impl Sentence {
                 items.sort_by_key(|t| {
                     let n = match t.key.at {
                         fl::At::Gen { ch } => ch,
-                        fl::At::Fx { slot, .. } => slot,
+                        fl::At::Fx { slot, .. } | fl::At::Logic { slot, .. } => slot,
                     };
                     (!t.is_sound(), n)
                 });
@@ -1072,7 +1098,12 @@ impl Sentence {
         self.picker_button = button.rect;
         let current = pinned.clone().or_else(|| self.want.clone());
         let groups = self.picker_groups();
-        let sizes: Vec<(bool, usize)> = std::iter::once((false, 1)).chain(groups.iter().map(|g| (true, g.1.len()))).collect();
+        let is_logic = self.bridge.is_some_and(|b| b.host() == crate::host::Host::Logic);
+        let sizes: Vec<(bool, usize)> = if is_logic {
+            groups.iter().map(|g| (true, g.1.len())).collect()
+        } else {
+            std::iter::once((false, 1)).chain(groups.iter().map(|g| (true, g.1.len()))).collect()
+        };
         let pad = 2.0 * glass::POP_PAD_PT;
         // a full column decides the side, here and in `popup`
         let want = PICK_COL_ROWS as f32 * Tok::POP_ROW_H + pad;
@@ -1113,21 +1144,27 @@ impl Sentence {
                                 ui.set_width(PICK_COL_W);
                                 for cell in col {
                                     match *cell {
-                                        glass::ColCell::Item { group: 0, .. } => {
-                                            if glass::pick_row(ui, id.with("follow"), pinned.is_none(), true, t.follow_fl, "", t.follow_fl_hover, None).clicked {
+                                        glass::ColCell::Item { group: 0, .. } if !is_logic => {
+                                            let follow_label = if self.bridge.is_some_and(|b| b.host() == crate::host::Host::Ableton) { t.follow_daw } else { t.follow_fl };
+                                            if glass::pick_row(ui, id.with("follow"), pinned.is_none(), true, follow_label, "", t.follow_fl_hover, None).clicked {
                                                 choice = Some(None);
                                             }
                                         }
                                         glass::ColCell::Head { group, .. } => {
-                                            let label = groups.get(group - 1).map(|g| g.0.as_str()).unwrap_or("");
+                                            let gi = if is_logic { group } else { group - 1 };
+                                            let label = groups.get(gi).map(|g| g.0.as_str()).unwrap_or("");
                                             glass::pick_header(ui, &glass::fit(ui, label, Tok::BODY, PICK_COL_W - 16.0));
                                         }
                                         glass::ColCell::Item { group, item } => {
-                                            let Some(tg) = groups.get(group - 1).and_then(|g| g.1.get(item)) else { continue };
+                                            let gi = if is_logic { group } else { group - 1 };
+                                            let Some(tg) = groups.get(gi).and_then(|g| g.1.get(item)) else { continue };
                                             let k = &tg.key;
                                             let place = match k.at {
                                                 fl::At::Gen { .. } => t.sound.to_string(),
                                                 fl::At::Fx { slot, .. } => format!("{} {slot}", t.fx),
+                                                fl::At::Logic { group: 0, .. } => t.sound.to_string(),
+                                                fl::At::Logic { group: 1, .. } => t.fx.to_string(),
+                                                fl::At::Logic { .. } => "AU".to_string(),
                                             };
                                             let row = glass::pick_row(ui, id.with(("row", k.id())), current.as_ref() == Some(k), true, &k.plugin, &place, &k.label(), None);
                                             if row.clicked {
@@ -1189,12 +1226,14 @@ impl Sentence {
     /// What the picker needs from FL and the field's own status, joined
     /// by " · ".
     fn note_text(&self, t: &Text) -> String {
+        let host = self.bridge.map_or(crate::host::Host::Fl, fl::Bridge::host);
         let note = match &self.link {
             _ if self.bridge.is_none() => String::new(),
             Link::Up if self.fl_loaded && self.targets.is_empty() => t.fl_no_plugins.to_string(),
+            Link::Up if self.want.is_none() && host == crate::host::Host::Logic => t.logic_picker_note.to_string(),
             Link::Up if self.want.is_none() => t.fl_click_plugin.to_string(),
             Link::Up => self.pick_note.text(t),
-            l => link_text(l, t).unwrap_or_default(),
+            l => link_text(l, host, t).unwrap_or_default(),
         };
         let status = self.status.text(t);
         let notes: Vec<&str> = [note.as_str(), status.as_str()].into_iter().filter(|n| !n.is_empty()).collect();
@@ -1973,6 +2012,11 @@ impl Sentence {
                     flip = Some(i);
                 }
                 line(ui, &m.line_in(&names, t), if m.keys.is_empty() { Tok::HINT } else { Tok::STRONG });
+                if let Some(b) = self.bridge.filter(|b| b.host() == crate::host::Host::Logic) {
+                    if let Some((_, Target::Param { plugin, index })) = m.keys.iter().find(|(_, tg)| matches!(tg, Target::Param { .. })) {
+                        learn_button(ui, b, plugin, *index, t);
+                    }
+                }
             });
         }
         if let (Some(w), false) = (&self.writer, self.walls.is_empty()) {
@@ -2017,6 +2061,11 @@ impl Sentence {
                     gone = Some(i);
                 }
                 line(ui, &m.line_in(&names, t), Tok::VALUE);
+                if let Some(b) = self.bridge.filter(|b| b.host() == crate::host::Host::Logic) {
+                    if let Some((_, Target::Param { plugin, index })) = m.keys.iter().find(|(_, tg)| matches!(tg, Target::Param { .. })) {
+                        learn_button(ui, b, plugin, *index, t);
+                    }
+                }
             });
         }
         if let Some(i) = gone.filter(|i| *i < self.kept.len()) {

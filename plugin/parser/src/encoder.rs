@@ -51,12 +51,15 @@ pub struct Encoder {
     window: usize,
     global_theta: f64,
     local_theta: f64,
+    cached_max_s: usize,
+    global_rope: (Tensor, Tensor),
+    local_rope: Option<(Tensor, Tensor)>,
 }
 
 impl Encoder {
     /// Takes the `{prefix}*` tensors out of `w`; `layers` > 0 keeps only
     /// the first layers (frame_parser's hf_layers).
-    pub fn load(cfg: &Config, w: &mut Weights, prefix: &str, layers: usize) -> Result<Self> {
+    pub fn load(cfg: &Config, w: &mut Weights, prefix: &str, layers: usize, max_src: usize) -> Result<Self> {
         let eps = cfg.norm_eps;
         let n = if layers > 0 { layers.min(cfg.num_hidden_layers) } else { cfg.num_hidden_layers };
         let mut layers = Vec::with_capacity(n);
@@ -77,6 +80,14 @@ impl Encoder {
                 global: i % cfg.global_attn_every_n_layers == 0,
             });
         }
+        let head_dim = cfg.hidden_size / cfg.num_attention_heads;
+        let cached_max_s = max_src.max(64);
+        let global_rope = rope_table(cached_max_s, head_dim, cfg.global_rope_theta)?;
+        let local_rope = if cfg.local_rope_theta == cfg.global_rope_theta {
+            None
+        } else {
+            Some(rope_table(cached_max_s, head_dim, cfg.local_rope_theta)?)
+        };
         Ok(Self {
             emb: w.emb(&format!("{prefix}embeddings.tok_embeddings.weight"))?,
             emb_norm: w.ln(&format!("{prefix}embeddings.norm"), false, eps)?,
@@ -87,6 +98,9 @@ impl Encoder {
             window: cfg.local_attention / 2,
             global_theta: cfg.global_rope_theta,
             local_theta: cfg.local_rope_theta,
+            cached_max_s,
+            global_rope,
+            local_rope,
         })
     }
 
@@ -95,11 +109,27 @@ impl Encoder {
         let s = ids.len();
         let mut x = norm(&self.emb_norm, &self.emb.rows(ids)?)?;
         let d = x.dim(1)? / self.heads;
-        let global_rope = rope_table(s, d, self.global_theta)?;
-        let local_rope = if self.local_theta == self.global_theta {
-            None
+        let (global_cos, global_sin, local_owned, global_owned) = if s <= self.cached_max_s {
+            (self.global_rope.0.narrow(0, 0, s)?, self.global_rope.1.narrow(0, 0, s)?, None, None)
         } else {
-            Some(rope_table(s, d, self.local_theta)?)
+            let g = rope_table(s, d, self.global_theta)?;
+            let l = if self.local_theta == self.global_theta {
+                None
+            } else {
+                Some(rope_table(s, d, self.local_theta)?)
+            };
+            (g.0.clone(), g.1.clone(), l, Some(g))
+        };
+        let _ = global_owned;
+        let local_pair = if let Some(ref l) = local_owned {
+            Some((l.0.clone(), l.1.clone()))
+        } else if s <= self.cached_max_s {
+            match &self.local_rope {
+                Some(r) => Some((r.0.narrow(0, 0, s)?, r.1.narrow(0, 0, s)?)),
+                None => None,
+            }
+        } else {
+            None
         };
         let window = window_mask(s, self.window)?;
         for l in &self.layers {
@@ -109,9 +139,9 @@ impl Encoder {
             };
             let qkv = l.wqkv.forward(&h)?; // (S, 3 * H * D)
             let hd = self.heads * d;
-            let (cos, sin) = match (&local_rope, l.global) {
+            let (cos, sin) = match (&local_pair, l.global) {
                 (Some(r), false) => (&r.0, &r.1),
-                _ => (&global_rope.0, &global_rope.1),
+                _ => (&global_cos, &global_sin),
             };
             let rot = |t: Tensor| -> Result<Tensor> {
                 let t = heads(&t, self.heads)?.unsqueeze(0)?;
@@ -133,8 +163,15 @@ impl Encoder {
 /// erf by Abramowitz-Stegun 7.1.26 (|error| < 1.5e-7, one exp), the form
 /// of PyTorch's vectorised CPU erf; libm's erff took 13 % of a parse.
 fn gelu_gate(m: &Tensor, inter: usize) -> Result<Tensor> {
-    let s = m.dim(0)?;
-    let v = m.flatten_all()?.to_vec1::<f32>()?;
+    let mc = if m.is_contiguous() { None } else { Some(m.contiguous()?) };
+    let mr = mc.as_ref().unwrap_or(m);
+    let s = mr.dim(0)?;
+    let (st, layout) = mr.storage_and_layout();
+    let candle_core::Storage::Cpu(cpu) = &*st else {
+        anyhow::bail!("parser activations live on the CPU");
+    };
+    let from = layout.start_offset();
+    let v = &cpu.as_slice::<f32>()?[from..from + s * 2 * inter];
     let mut out = Vec::with_capacity(s * inter);
     for row in v.chunks_exact(2 * inter) {
         let (a, g) = row.split_at(inter);

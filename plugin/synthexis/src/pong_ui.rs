@@ -498,6 +498,14 @@ impl PongUi {
             if let Some(n) = &note {
                 param_find::note_line(ui, n);
             }
+            if let Action::Param { key, index, .. } = action {
+                let b = crate::fl::bridge();
+                if b.host() == crate::host::Host::Logic {
+                    if let Some(k) = crate::fl::Key::parse(key) {
+                        crate::sentence::learn_button(ui, b, &k, *index, t);
+                    }
+                }
+            }
         });
         let Some(how) = how else { return };
         let mut h = how;
